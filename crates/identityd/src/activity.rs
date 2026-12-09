@@ -20,16 +20,6 @@ const MAX_WINDOW_TEXT_CHARS: usize = 1024;
 #[cfg(windows)]
 const WINDOW_TEXT_TIMEOUT_MS: usize = 25;
 #[cfg(windows)]
-const VT_I4: u16 = 3;
-#[cfg(windows)]
-const CHILDID_SELF: i32 = 0;
-#[cfg(windows)]
-const OBJID_CLIENT: u32 = 0xFFFF_FFFCu32;
-#[cfg(windows)]
-const COINIT_APARTMENTTHREADED: u32 = 0x2;
-#[cfg(windows)]
-const RPC_E_CHANGED_MODE: i32 = -2147417850;
-#[cfg(windows)]
 const WINDOWS_DEEP_ACTIVE_TEXT_ENV: &str = "IDENTITYD_ENABLE_DEEP_ACTIVE_WINDOW_TEXT";
 
 #[derive(Debug)]
@@ -165,7 +155,12 @@ fn deep_active_window_text_enabled() -> bool {
 
 #[cfg(windows)]
 fn normalize_capture_text(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Accessibility strings are length-prefixed, but Windows clipboard text ends at NUL.
+    input
+        .split(|ch: char| ch.is_whitespace() || ch == '\0')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(windows)]
@@ -384,501 +379,114 @@ fn capture_foreground_window_snapshot() -> Result<Option<WindowSnapshot>, Activi
 }
 
 #[cfg(windows)]
-fn read_uia_text(_hwnd: *mut std::ffi::c_void) -> Option<String> {
-    use std::ffi::c_void;
-
-    type Hresult = i32;
-    type Bstr = *mut u16;
-
-    #[repr(C)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
+fn bounded_control_text(text: &[u16]) -> String {
+    let mut end = text.len().min(MAX_WINDOW_TEXT_CHARS);
+    if end < text.len() && (0xD800..=0xDBFF).contains(&text[end - 1]) {
+        end -= 1;
     }
-
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    union VariantData {
-        bstr_val: Bstr,
-        _pad: usize,
-    }
-
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct Variant {
-        vt: u16,
-        _reserved1: u16,
-        _reserved2: u16,
-        _reserved3: u16,
-        data: VariantData,
-    }
-
-    const VT_BSTR: u16 = 8;
-
-    impl Default for Variant {
-        fn default() -> Self {
-            Self {
-                vt: 0,
-                _reserved1: 0,
-                _reserved2: 0,
-                _reserved3: 0,
-                data: VariantData { _pad: 0 },
-            }
-        }
-    }
-
-    #[repr(C)]
-    struct IUnknown {
-        lp_vtbl: *const IUnknownVtbl,
-    }
-
-    #[repr(C)]
-    struct IUnknownVtbl {
-        query_interface:
-            unsafe extern "system" fn(*mut IUnknown, *const Guid, *mut *mut c_void) -> Hresult,
-        add_ref: unsafe extern "system" fn(*mut IUnknown) -> u32,
-        release: unsafe extern "system" fn(*mut IUnknown) -> u32,
-    }
-
-    #[repr(C)]
-    struct Automation {
-        lp_vtbl: *const AutomationVtbl,
-    }
-
-    #[repr(C)]
-    struct AutomationVtbl {
-        parent: IUnknownVtbl,
-        _pad0: [usize; 5], // indices 3-7: CompareElements, CompareRuntimeIds, GetRootElement, ElementFromHandle, ElementFromPoint
-        get_focused_element:
-            unsafe extern "system" fn(*mut Automation, *mut *mut c_void) -> Hresult,
-    }
-
-    #[repr(C)]
-    struct Element {
-        lp_vtbl: *const ElementVtbl,
-    }
-
-    #[repr(C)]
-    struct ElementVtbl {
-        parent: IUnknownVtbl,
-        _pad0: [usize; 7], // indices 3-9: SetFocus .. BuildUpdatedCache
-        get_current_property_value: unsafe extern "system" fn(
-            *mut Element,
-            i32,          // propertyId
-            *mut Variant, // retVal
-        ) -> Hresult,
-    }
-
-    // CLSID_CUIAutomation: {FF48DBA4-60EF-4201-AA87-54103EEF594E}
-    const CLSID_CUIAUTOMATION: Guid = Guid {
-        data1: 0xFF48_DBA4,
-        data2: 0x60EF,
-        data3: 0x4201,
-        data4: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E],
-    };
-    // IID_IUIAutomation: {30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}
-    const IID_IUIAUTOMATION: Guid = Guid {
-        data1: 0x30CB_E57D,
-        data2: 0xD9D0,
-        data3: 0x452A,
-        data4: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE],
-    };
-
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(pv_reserved: *mut c_void, coinit: u32) -> Hresult;
-        fn CoUninitialize();
-        fn CoCreateInstance(
-            rclsid: *const Guid,
-            pUnkOuter: *mut c_void,
-            dwClsContext: u32,
-            riid: *const Guid,
-            ppv: *mut *mut c_void,
-        ) -> Hresult;
-    }
-
-    #[link(name = "oleaut32")]
-    extern "system" {
-        fn SysFreeString(bstr: Bstr);
-        fn SysStringLen(bstr: Bstr) -> u32;
-    }
-
-    const CLSCTX_INPROC_SERVER: u32 = 1;
-    const UIA_NAME_PROPERTY_ID: i32 = 30005;
-    const UIA_VALUE_VALUE_PROPERTY_ID: i32 = 30045;
-
-    struct ComInitGuard(bool);
-
-    impl Drop for ComInitGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
-    }
-
-    struct AutoRelease<T> {
-        ptr: *mut T,
-    }
-
-    impl<T> AutoRelease<T> {
-        unsafe fn release(&self) {
-            if !self.ptr.is_null() {
-                let unk = self.ptr.cast::<IUnknown>();
-                unsafe {
-                    ((*(*unk).lp_vtbl).release)(unk);
-                }
-            }
-        }
-    }
-
-    impl<T> Drop for AutoRelease<T> {
-        fn drop(&mut self) {
-            unsafe {
-                self.release();
-            }
-        }
-    }
-
-    fn take_bstr(value: Bstr) -> String {
-        if value.is_null() {
-            return String::new();
-        }
-        let len = unsafe { SysStringLen(value) as usize };
-        let text = normalize_capture_text(&String::from_utf16_lossy(unsafe {
-            std::slice::from_raw_parts(value, len)
-        }));
-        unsafe {
-            SysFreeString(value);
-        }
-        text
-    }
-
-    let init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
-    let _com_guard = if init >= 0 {
-        ComInitGuard(true)
-    } else if init == RPC_E_CHANGED_MODE {
-        ComInitGuard(false)
-    } else {
-        return None;
-    };
-
-    // Create CUIAutomation
-    let mut raw_automation = std::ptr::null_mut();
-    let hr = unsafe {
-        CoCreateInstance(
-            &CLSID_CUIAUTOMATION,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IUIAUTOMATION,
-            &mut raw_automation,
-        )
-    };
-    if hr < 0 || raw_automation.is_null() {
-        return None;
-    }
-    let auto = AutoRelease::<Automation> {
-        ptr: raw_automation.cast::<Automation>(),
-    };
-
-    // Get focused element
-    let mut raw_element = std::ptr::null_mut::<c_void>();
-    let hr = unsafe { ((*(*auto.ptr).lp_vtbl).get_focused_element)(auto.ptr, &mut raw_element) };
-    if hr < 0 || raw_element.is_null() {
-        return None;
-    }
-
-    let element = AutoRelease::<Element> {
-        ptr: raw_element.cast::<Element>(),
-    };
-
-    // Try Value property first (edit controls, text boxes)
-    let mut value_variant = Variant::default();
-    let value_hr = unsafe {
-        ((*(*element.ptr).lp_vtbl).get_current_property_value)(
-            element.ptr,
-            UIA_VALUE_VALUE_PROPERTY_ID,
-            &mut value_variant,
-        )
-    };
-    let value_text = if value_hr >= 0 && value_variant.vt == VT_BSTR {
-        take_bstr(unsafe { value_variant.data.bstr_val })
-    } else {
-        String::new()
-    };
-
-    // Try Name property as fallback
-    let mut name_variant = Variant::default();
-    let name_hr = unsafe {
-        ((*(*element.ptr).lp_vtbl).get_current_property_value)(
-            element.ptr,
-            UIA_NAME_PROPERTY_ID,
-            &mut name_variant,
-        )
-    };
-    let name_text = if name_hr >= 0 && name_variant.vt == VT_BSTR {
-        take_bstr(unsafe { name_variant.data.bstr_val })
-    } else {
-        String::new()
-    };
-
-    let result = prefer_text(value_text, name_text);
-    if result.is_empty() {
-        None
-    } else {
-        Some(result)
-    }
-}
-
-fn focused_control_text(root_hwnd: *mut std::ffi::c_void, title: &str) -> Option<String> {
-    use std::ffi::c_void;
-
-    type Bool = i32;
-    type Dword = u32;
-    type Hwnd = *mut c_void;
-
-    #[repr(C)]
-    struct GuiThreadInfo {
-        cb_size: Dword,
-        flags: Dword,
-        hwnd_active: Hwnd,
-        hwnd_focus: Hwnd,
-        hwnd_capture: Hwnd,
-        hwnd_menu_owner: Hwnd,
-        hwnd_move_size: Hwnd,
-        hwnd_caret: Hwnd,
-        caret_left: i32,
-        caret_top: i32,
-        caret_right: i32,
-        caret_bottom: i32,
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetGUIThreadInfo(idThread: Dword, pgui: *mut GuiThreadInfo) -> Bool;
-        fn IsChild(hWndParent: Hwnd, hWnd: Hwnd) -> Bool;
-    }
-
-    let mut gui = GuiThreadInfo {
-        cb_size: std::mem::size_of::<GuiThreadInfo>() as Dword,
-        flags: 0,
-        hwnd_active: std::ptr::null_mut(),
-        hwnd_focus: std::ptr::null_mut(),
-        hwnd_capture: std::ptr::null_mut(),
-        hwnd_menu_owner: std::ptr::null_mut(),
-        hwnd_move_size: std::ptr::null_mut(),
-        hwnd_caret: std::ptr::null_mut(),
-        caret_left: 0,
-        caret_top: 0,
-        caret_right: 0,
-        caret_bottom: 0,
-    };
-
-    if unsafe { GetGUIThreadInfo(0, &mut gui) } == 0 || gui.hwnd_focus.is_null() {
-        return None;
-    }
-
-    if gui.hwnd_focus != root_hwnd && unsafe { IsChild(root_hwnd, gui.hwnd_focus) } == 0 {
-        return None;
-    }
-
-    let uia_text = read_uia_text(gui.hwnd_focus).unwrap_or_default();
-    let msaa_text = if uia_text.is_empty() {
-        read_accessible_text(gui.hwnd_focus)
-    } else {
-        String::new()
-    };
-    let focused_text = prefer_text(
-        prefer_text(uia_text, msaa_text),
-        read_window_text(gui.hwnd_focus),
-    );
-    if focused_text.is_empty() || focused_text == title {
-        None
-    } else {
-        Some(focused_text)
-    }
+    normalize_capture_text(&String::from_utf16_lossy(&text[..end]))
 }
 
 #[cfg(windows)]
-fn read_accessible_text(hwnd: *mut std::ffi::c_void) -> String {
-    use std::ffi::c_void;
-
-    type Hresult = i32;
-    type Bstr = *mut u16;
-
-    #[repr(C)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
-
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    union VariantData {
-        l_val: i32,
-    }
-
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct Variant {
-        vt: u16,
-        w_reserved1: u16,
-        w_reserved2: u16,
-        w_reserved3: u16,
-        data: VariantData,
-    }
-
-    #[repr(C)]
-    struct IAccessible {
-        lp_vtbl: *const IAccessibleVtbl,
-    }
-
-    #[repr(C)]
-    struct IAccessibleVtbl {
-        query_interface: usize,
-        add_ref: unsafe extern "system" fn(*mut IAccessible) -> u32,
-        release: unsafe extern "system" fn(*mut IAccessible) -> u32,
-        get_type_info_count: usize,
-        get_type_info: usize,
-        get_ids_of_names: usize,
-        invoke: usize,
-        get_acc_parent: usize,
-        get_acc_child_count: usize,
-        get_acc_child: usize,
-        get_acc_name: unsafe extern "system" fn(*mut IAccessible, Variant, *mut Bstr) -> Hresult,
-        get_acc_value: unsafe extern "system" fn(*mut IAccessible, Variant, *mut Bstr) -> Hresult,
-    }
-
-    const IID_IACCESSIBLE: Guid = Guid {
-        data1: 0x6187_36E0,
-        data2: 0x3C3D,
-        data3: 0x11CF,
-        data4: [0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-    };
-
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(pv_reserved: *mut c_void, coinit: u32) -> Hresult;
-        fn CoUninitialize();
-    }
-
-    #[link(name = "oleacc")]
-    extern "system" {
-        fn AccessibleObjectFromWindow(
-            hwnd: *mut c_void,
-            object_id: u32,
-            riid: *const Guid,
-            object: *mut *mut c_void,
-        ) -> Hresult;
-    }
-
-    #[link(name = "oleaut32")]
-    extern "system" {
-        fn SysFreeString(bstr: Bstr);
-        fn SysStringLen(bstr: Bstr) -> u32;
-    }
-
-    struct ComInitGuard(bool);
-
-    impl Drop for ComInitGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
-    }
-
-    struct AccessibleGuard(*mut IAccessible);
-
-    impl Drop for AccessibleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    ((*(*self.0).lp_vtbl).release)(self.0);
-                }
-            }
-        }
-    }
-
-    fn variant_self() -> Variant {
-        Variant {
-            vt: VT_I4,
-            w_reserved1: 0,
-            w_reserved2: 0,
-            w_reserved3: 0,
-            data: VariantData {
-                l_val: CHILDID_SELF,
+pub(crate) fn focused_control_text(root: *mut std::ffi::c_void, title: &str) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{HWND, RPC_E_CHANGED_MODE},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        },
+        UI::{
+            Accessibility::{
+                CUIAutomation, IUIAutomation, IUIAutomationLegacyIAccessiblePattern,
+                IUIAutomationValuePattern, UIA_LegacyIAccessiblePatternId, UIA_ValuePatternId,
             },
+            WindowsAndMessaging::{
+                GetForegroundWindow, GetGUIThreadInfo, IsChild, GUITHREADINFO,
+                STATE_SYSTEM_PROTECTED,
+            },
+        },
+    };
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
         }
     }
 
-    fn take_bstr_text(value: Bstr) -> String {
-        if value.is_null() {
-            return String::new();
+    let root = HWND(root);
+    unsafe {
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(0, &mut gui).ok()?;
+        if GetForegroundWindow() != root
+            || gui.hwndFocus.is_invalid()
+            || (gui.hwndFocus != root && !IsChild(root, gui.hwndFocus).as_bool())
+        {
+            return None;
         }
 
-        let len = unsafe { SysStringLen(value) as usize };
-        let text = normalize_capture_text(&String::from_utf16_lossy(unsafe {
-            std::slice::from_raw_parts(value, len)
-        }));
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        let _apartment = initialized.is_ok().then(|| Apartment);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let element = automation.GetFocusedElement().ok()?;
 
-        unsafe {
-            SysFreeString(value);
+        // Virtual controls (such as HTML inputs) may have no HWND. Check their
+        // nearest native ancestor before asking the provider for any text.
+        let native = element.CurrentNativeWindowHandle().ok()?;
+        let mut owner = native;
+        if owner.is_invalid() {
+            let walker = automation.RawViewWalker().ok()?;
+            let mut ancestor = element.clone();
+            for _ in 0..64 {
+                ancestor = walker.GetParentElement(&ancestor).ok()?;
+                owner = ancestor.CurrentNativeWindowHandle().ok()?;
+                if !owner.is_invalid() {
+                    break;
+                }
+            }
+        }
+        if owner.is_invalid()
+            || (owner != root && !IsChild(root, owner).as_bool())
+            || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || element.CurrentIsPassword().ok()?.as_bool()
+        {
+            return None;
+        }
+        let legacy: Option<IUIAutomationLegacyIAccessiblePattern> = element
+            .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
+            .ok();
+        if let Some(pattern) = &legacy {
+            if pattern.CurrentState().ok()? & STATE_SYSTEM_PROTECTED != 0 {
+                return None;
+            }
         }
 
-        text
+        let value: Option<IUIAutomationValuePattern> =
+            element.GetCurrentPatternAs(UIA_ValuePatternId).ok();
+        let mut text = value
+            .and_then(|pattern| pattern.CurrentValue().ok())
+            .map(|value| bounded_control_text(&value))
+            .unwrap_or_default();
+        if text.is_empty() {
+            if let Some(value) = legacy.and_then(|pattern| pattern.CurrentValue().ok()) {
+                text = bounded_control_text(&value);
+            }
+        }
+        if text.is_empty() && native == gui.hwndFocus && native != root {
+            text = read_window_text_via_message(native.0);
+        }
+        if text.is_empty() {
+            text = bounded_control_text(&element.CurrentName().ok()?);
+        }
+        (GetForegroundWindow() == root && !text.is_empty() && text != title).then_some(text)
     }
-
-    let init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
-    let _com_guard = if init >= 0 {
-        ComInitGuard(true)
-    } else if init == RPC_E_CHANGED_MODE {
-        ComInitGuard(false)
-    } else {
-        return String::new();
-    };
-
-    let mut raw_object = std::ptr::null_mut();
-    let accessible_result = unsafe {
-        AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, &IID_IACCESSIBLE, &mut raw_object)
-    };
-
-    if accessible_result < 0 || raw_object.is_null() {
-        return String::new();
-    }
-
-    let accessible = AccessibleGuard(raw_object.cast::<IAccessible>());
-    let self_variant = variant_self();
-
-    let mut acc_name = std::ptr::null_mut();
-    let name_result = unsafe {
-        ((*(*accessible.0).lp_vtbl).get_acc_name)(accessible.0, self_variant, &mut acc_name)
-    };
-    let name = if name_result >= 0 {
-        take_bstr_text(acc_name)
-    } else {
-        String::new()
-    };
-
-    let mut acc_value = std::ptr::null_mut();
-    let value_result = unsafe {
-        ((*(*accessible.0).lp_vtbl).get_acc_value)(accessible.0, self_variant, &mut acc_value)
-    };
-    let value = if value_result >= 0 {
-        take_bstr_text(acc_value)
-    } else {
-        String::new()
-    };
-
-    prefer_text(name, value)
 }
 
 #[cfg(windows)]
@@ -957,11 +565,8 @@ fn read_window_text_via_message(hwnd: *mut std::ffi::c_void) -> String {
         return String::new();
     }
 
-    let text_len = length_result.min(MAX_WINDOW_TEXT_CHARS.saturating_sub(1));
-    if text_len == 0 {
-        return String::new();
-    }
-
+    // One extra code unit lets the shared bound recognize a pair across the cutoff.
+    let text_len = length_result.min(MAX_WINDOW_TEXT_CHARS + 1);
     let mut buffer = vec![0u16; text_len + 1];
     let mut copied = 0usize;
     let sent = unsafe {
@@ -984,7 +589,7 @@ fn read_window_text_via_message(hwnd: *mut std::ffi::c_void) -> String {
         .iter()
         .position(|value| *value == 0)
         .unwrap_or(buffer.len());
-    normalize_capture_text(&String::from_utf16_lossy(&buffer[..end]))
+    bounded_control_text(&buffer[..end])
 }
 
 #[cfg(windows)]
@@ -1079,10 +684,10 @@ fn executable_name(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_capture_content, prefer_text, should_emit_snapshot, WindowSnapshot};
+    use super::{format_capture_content, should_emit_snapshot, WindowSnapshot};
 
     #[cfg(windows)]
-    use super::executable_name;
+    use super::{executable_name, prefer_text};
 
     #[test]
     fn formats_window_capture_as_plain_local_context() {
@@ -1126,6 +731,7 @@ mod tests {
         assert!(should_emit_snapshot(Some(&first), &third));
     }
 
+    #[cfg(windows)]
     #[test]
     fn prefers_richer_fallback_text_when_available() {
         assert_eq!(
@@ -1137,9 +743,17 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn accessibility_variant_targets_self_child() {
-        assert_eq!(super::VT_I4, 3);
-        assert_eq!(super::CHILDID_SELF, 0);
+    fn bounds_focused_text_without_splitting_surrogate_pairs() {
+        let prefix = "x".repeat(super::MAX_WINDOW_TEXT_CHARS - 1);
+        let value: Vec<_> = format!("{prefix}🌳tail").encode_utf16().collect();
+        assert_eq!(super::bounded_control_text(&value), prefix);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focused_text_keeps_content_after_embedded_clipboard_terminators() {
+        let value: Vec<_> = "  draft\0\0\t続き  ".encode_utf16().collect();
+        assert_eq!(super::bounded_control_text(&value), "draft 続き");
     }
 
     #[cfg(windows)]

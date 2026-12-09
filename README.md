@@ -61,6 +61,14 @@ cargo build --locked --release -p identityd --target-dir target
 
 The [hotkey check](scripts/test-identity-hotkey.ps1) seeds two profiles and two notes in a temporary workspace. It activates a test editor and presses the real hotkey under three window titles. Orchard Annex and Orchard North must each copy their own guardrail and note. Orchard South must match neither profile and return no facts from the fixture. The check restores the original clipboard text if the test's copy is still current.
 
+With Microsoft Edge installed, this command checks the roadmap's editor, terminal, and browser cases together.
+
+```powershell
+.\scripts\test-identity-hotkey.ps1 -CheckApplications
+```
+
+This run checks ordinary and password text boxes in the editor, then opens a dedicated Command Prompt and a local HTML page in a temporary Edge profile. Leave the test windows in the foreground as they appear. For each application the script verifies the active window title and owning process in the copied block. The terminal must return the Annex guardrail and note, and Edge must return North's.
+
 ## Layout
 
 | Path | What |
