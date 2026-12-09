@@ -48,6 +48,19 @@ Or use `start-identity.cmd` / `start-identity-hidden.cmd` on Windows.
 
 To try explicit agent write-back in a temporary workspace, run the [reviewed outcome example](docs/bidirectional-state-synchronization-architecture.md#run-the-write-back-example).
 
+### Check project context on the Windows clipboard
+
+Phase 2 calls for a hotkey that picks a project from the active window and copies that project's guardrails and relevant memories. [Original MVP success criteria](https://github.com/FiNdAlMkSkInDaL/Identity/blob/18e114a4f2093dfd93c9ea3bd5b78e77ac93d800/docs/engineering-roadmap.md#6-mvp-success-criteria)
+
+Run these commands from the repository root on an interactive Windows desktop with an empty or plain-text clipboard and `Ctrl+Shift+I` available.
+
+```powershell
+cargo build --locked --release -p identityd --target-dir target
+.\scripts\test-identity-hotkey.ps1
+```
+
+The [hotkey check](scripts/test-identity-hotkey.ps1) seeds two profiles and two notes in a temporary workspace. It activates a test editor and presses the real hotkey under three window titles. Orchard Annex and Orchard North must each copy their own guardrail and note. Orchard South must match neither profile and return no facts from the fixture. The check restores the original clipboard text if the test's copy is still current.
+
 ## Layout
 
 | Path | What |

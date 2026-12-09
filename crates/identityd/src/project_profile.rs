@@ -37,6 +37,10 @@ pub fn find_matching_profile(
 
     for profile in profiles {
         for filter in &profile.window_filters {
+            let filter = filter.trim();
+            if filter.is_empty() {
+                continue;
+            }
             let filter_lower = filter.to_lowercase();
             if title_lower.contains(&filter_lower) || proc_lower.contains(&filter_lower) {
                 return Some(profile.clone());
@@ -113,6 +117,37 @@ mod tests {
             focused_text: None,
         };
         assert_eq!(find_matching_profile(&profiles, &snap3), None);
+    }
+
+    #[test]
+    fn blank_filters_do_not_claim_other_windows() {
+        let profiles = [
+            ProjectProfile {
+                name: "orchard-annex".into(),
+                window_filters: vec!["".into(), " ".into(), "Orchard Annex Desk".into()],
+                guardrails: vec![],
+                memory_query_terms: vec![],
+            },
+            ProjectProfile {
+                name: "orchard-north".into(),
+                window_filters: vec!["  orchard north desk\t".into()],
+                guardrails: vec![],
+                memory_query_terms: vec![],
+            },
+        ];
+
+        let mut snapshot = ContextSnapshot {
+            process_name: "editor".into(),
+            window_title: "Orchard North Desk".into(),
+            focused_text: None,
+        };
+        assert_eq!(
+            find_matching_profile(&profiles, &snapshot),
+            Some(profiles[1].clone())
+        );
+
+        snapshot.window_title = "Orchard South Desk".into();
+        assert_eq!(find_matching_profile(&profiles, &snapshot), None);
     }
 
     #[test]

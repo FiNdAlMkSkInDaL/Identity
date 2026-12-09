@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RECENT_PAGE_CONTEXT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+const CLIPBOARD_BLOCK_LIMIT: usize = 8000; // UTF-16 code units, as on the Windows clipboard.
 const CONTEXT_FACT_CHAR_BUDGET: usize = 1200;
 const CONTEXT_FACT_MAX_CHARS: usize = 320;
 const MAX_ACTIVITY_WINDOW_FACTS: usize = 1;
@@ -55,49 +56,128 @@ impl From<crate::identity::IdentityError> for ContextBuildError {
 
 impl IdentityContext {
     pub fn to_context_block(&self) -> String {
-        let mut output = String::new();
-        output.push_str(&format!(
-            "[IDENTITY-CONTEXT-BLOCK: {}]\n",
-            self.session_token
-        ));
-        output.push_str(&format!(
-            "- Authorization expiry epoch ms: {}\n",
-            self.expiry_epoch_ms
-        ));
-        output.push_str(&format!("- Active Application: {}\n", self.process_name));
-        output.push_str(&format!("- Active Window: {}\n", self.window_title));
-
-        if let Some(focused) = &self.focused_text {
-            output.push_str(&format!("- Focused Control: {}\n", focused));
-        }
-
-        if let Some(profile) = &self.profile_name {
-            output.push_str(&format!("- Active Profile: {}\n", profile));
-        }
-
-        if !self.guardrails.is_empty() {
-            output.push_str("- Guardrails:\n");
-            for rule in &self.guardrails {
-                output.push_str(&format!("  - {}\n", rule));
-            }
-        }
-
-        output.push_str("- Relevant Local Context:\n");
-        if self.facts.is_empty() {
-            output.push_str("  - No matching local context found.\n");
+        let focused_label = self
+            .focused_text
+            .as_ref()
+            .map_or("", |_| "\n- Focused Control: ");
+        let profile_label = self
+            .profile_name
+            .as_ref()
+            .map_or("", |_| "\n- Active Profile: ");
+        let guardrails_label = if self.guardrails.is_empty() {
+            ""
         } else {
-            for fact in &self.facts {
-                output.push_str(&format!("  - {}\n", fact));
-            }
+            "\n- Guardrails:"
+        };
+        let render = |token: &str,
+                      app: &str,
+                      window: &str,
+                      focus: &str,
+                      profile: &str,
+                      rules: &str,
+                      facts: &str| {
+            format!(
+                "[IDENTITY-CONTEXT-BLOCK: {token}]\n- Authorization expiry epoch ms: {}\n\
+                 - Active Application: {app}\n- Active Window: {window}{focused_label}{focus}\
+                 {profile_label}{profile}{guardrails_label}{rules}\n- Relevant Local Context:{facts}\n\
+                 [IDENTITY-CONTEXT-BLOCK-END: {token}]",
+                self.expiry_epoch_ms
+            )
+        };
+
+        // The empty frame is ASCII. Reserve all labels, separators and both token copies.
+        let mut remaining = CLIPBOARD_BLOCK_LIMIT - render("", "", "", "", "", "", "").len();
+        let mut token_room = remaining / 2;
+        let token = take_clipboard_text(&self.session_token, &mut token_room);
+        remaining -= 2 * token.encode_utf16().count();
+
+        // Keep complete rules in profile order. A clipped instruction could change its meaning.
+        const OMITTED_RULES: &str = "\n  - [Additional guardrails omitted for length.]";
+        let (mut rules, mut rule_units) = fitting_bullets(&self.guardrails, remaining);
+        let missing_rules = rules.len() != self.guardrails.len();
+        let mut rules_text = String::new();
+        let show_omission = missing_rules && remaining >= OMITTED_RULES.len();
+        if show_omission {
+            (rules, rule_units) =
+                fitting_bullets(&self.guardrails, remaining - OMITTED_RULES.len());
+            remaining -= OMITTED_RULES.len();
         }
+        append_bullets(&mut rules_text, rules);
+        if show_omission {
+            rules_text.push_str(OMITTED_RULES);
+        }
+        remaining -= rule_units;
 
-        output.push_str(&format!(
-            "[IDENTITY-CONTEXT-BLOCK-END: {}]",
-            self.session_token
-        ));
+        let app = take_clipboard_text(&self.process_name, &mut remaining);
+        let profile = self.profile_name.as_deref().unwrap_or("");
+        let profile = take_clipboard_text(profile, &mut remaining);
+        let window = take_clipboard_text(&self.window_title, &mut remaining);
+        let focus = self.focused_text.as_deref().unwrap_or("");
+        let focus = take_clipboard_text(focus, &mut remaining);
 
-        output
+        let mut facts_text = String::new();
+        if self.facts.is_empty() {
+            const NO_MATCH: &str = "\n  - No matching local context found.";
+            if remaining >= NO_MATCH.len() {
+                facts_text.push_str(NO_MATCH);
+            }
+        } else if !missing_rules {
+            let (facts, _) = fitting_bullets(&self.facts, remaining);
+            append_bullets(&mut facts_text, facts);
+        }
+        render(
+            &token,
+            &app,
+            &window,
+            &focus,
+            &profile,
+            &rules_text,
+            &facts_text,
+        )
     }
+}
+
+const BULLET: &str = "\n  - ";
+
+fn fitting_bullets(items: &[String], budget: usize) -> (&[String], usize) {
+    let mut used = 0;
+    for (index, item) in items.iter().enumerate() {
+        let cost = BULLET.len() + item.encode_utf16().take(budget - used + 1).count();
+        if cost > budget - used {
+            return (&items[..index], used);
+        }
+        used += cost;
+    }
+    (items, used)
+}
+
+fn append_bullets(output: &mut String, items: &[String]) {
+    for item in items {
+        output.push_str(BULLET);
+        output.push_str(item);
+    }
+}
+
+fn take_clipboard_text<'a>(value: &'a str, remaining: &mut usize) -> std::borrow::Cow<'a, str> {
+    let units = value.encode_utf16().take(*remaining + 1).count();
+    if units <= *remaining {
+        *remaining -= units;
+        return value.into();
+    }
+    if *remaining == 0 {
+        return "".into();
+    }
+    *remaining -= 1; // Leave room for the ellipsis, even at a surrogate-pair boundary.
+    let mut clipped = String::new();
+    for ch in value.chars() {
+        if ch.len_utf16() > *remaining {
+            break;
+        }
+        clipped.push(ch);
+        *remaining -= ch.len_utf16();
+    }
+    clipped.push('…');
+    clipped.into()
 }
 
 pub fn build_identity_context(
@@ -631,6 +711,77 @@ mod tests {
     use crate::workspace::IdentityPaths;
     use rusqlite::params;
     use std::fs;
+
+    fn clipboard_fixture() -> IdentityContext {
+        IdentityContext {
+            session_token: "slice_test".into(),
+            expiry_epoch_ms: 123,
+            process_name: "editor".into(),
+            window_title: "Notes".into(),
+            focused_text: Some("Draft".into()),
+            profile_name: Some("Orchard".into()),
+            guardrails: vec!["Keep it local.".into()],
+            facts: vec!["Highest-ranked fact.".into()],
+        }
+    }
+
+    #[test]
+    fn clipboard_budget_keeps_exact_fit_and_drops_lower_ranked_facts_first() {
+        let mut ctx = clipboard_fixture();
+        let ordinary = concat!(
+            "[IDENTITY-CONTEXT-BLOCK: slice_test]\n",
+            "- Authorization expiry epoch ms: 123\n",
+            "- Active Application: editor\n",
+            "- Active Window: Notes\n",
+            "- Focused Control: Draft\n",
+            "- Active Profile: Orchard\n",
+            "- Guardrails:\n  - Keep it local.\n",
+            "- Relevant Local Context:\n  - Highest-ranked fact.\n",
+            "[IDENTITY-CONTEXT-BLOCK-END: slice_test]"
+        );
+        assert_eq!(ctx.to_context_block(), ordinary);
+
+        // Each emoji occupies two UTF-16 units on the Windows clipboard.
+        let room = 8000 - ordinary.encode_utf16().count();
+        let padding = "🌳".repeat(room / 2) + &"x".repeat(room % 2);
+        ctx.window_title.push_str(&padding);
+        let exact = ordinary.replace("Notes", &ctx.window_title);
+        assert_eq!(exact.encode_utf16().count(), 8000);
+        assert_eq!(ctx.to_context_block(), exact);
+
+        ctx.facts.push("Second-ranked fact.".into());
+        ctx.facts.push("Last-ranked fact.".into());
+        assert_eq!(ctx.to_context_block(), exact);
+
+        // Even when the last bullet would fit, it cannot displace the one above it.
+        ctx.window_title = format!("Notes{}", "x".repeat(room - 6));
+        ctx.facts[2] = "x".into();
+        assert_eq!(
+            ctx.to_context_block(),
+            ordinary.replace("Notes", &ctx.window_title)
+        );
+    }
+
+    #[test]
+    fn clipboard_budget_bounds_oversized_guardrails_and_window_text_including_envelope() {
+        let mut ctx = clipboard_fixture();
+        ctx.window_title = "窓🌳".repeat(4000);
+        ctx.focused_text = Some("📝".repeat(5000));
+        ctx.guardrails.push("🛑".repeat(5000));
+
+        let block = ctx.to_context_block();
+        assert!(block.encode_utf16().count() <= 8000);
+        assert!(block.starts_with("[IDENTITY-CONTEXT-BLOCK: slice_test]\n"));
+        assert!(block.ends_with("\n[IDENTITY-CONTEXT-BLOCK-END: slice_test]"));
+        assert!(block.contains("- Authorization expiry epoch ms: 123\n"));
+        assert!(block.contains("- Active Window:"));
+        assert!(block.contains("- Active Profile: Orchard\n"));
+        assert!(block.contains(
+            "- Guardrails:\n  - Keep it local.\n  - [Additional guardrails omitted for length.]\n"
+        ));
+        assert!(!block.contains('🛑'));
+        assert!(!block.contains("Highest-ranked fact."));
+    }
 
     #[test]
     fn test_security_block_active_window() {
