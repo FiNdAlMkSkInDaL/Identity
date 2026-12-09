@@ -4,7 +4,7 @@ This document proposes the architecture for solving the first major Identity cha
 
 The goal is to eliminate cloud dependency by executing the complete data ingestion, synthesis, and vectorization pipeline directly on client hardware.
 
-For implementation sequencing, see the Phase 1 plan in [Engineering Roadmap](engineering-roadmap.md).
+The [real-model ONNX check](#real-model-onnx-check) records the verified Phase 1 embedding path.
 
 Target operating constraints:
 
@@ -12,6 +12,44 @@ Target operating constraints:
 - Sub-50MB memory footprint for ambient daemon operations.
 - No noticeable CPU, GPU, or battery degradation during active user workflows.
 - Privacy-preserving local processing by default.
+
+## Real-model ONNX check
+
+On Windows ARM64, `identityd` promoted two notes with the pretrained `sentence-transformers/all-MiniLM-L6-v2` model and used that model to embed a search query. The check used ONNX Runtime 1.23.2 on CPU in the daemon and a separate Python ONNX Runtime 1.27.0 CPU session as the reference. Inference and storage ran locally. [Pinned model and vocabulary](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/1110a243fdf4706b3f48f1d95db1a4f5529b4d41) · [Native runtime release](https://github.com/microsoft/onnxruntime/releases/tag/v1.23.2)
+
+The verifier compares all 384 persisted floats per note against independent inference on the same token IDs. The largest component difference was under `0.000001` in both a fresh workspace and one upgraded from the previous binary. The SQLite blobs also matched their filesystem mirrors byte for byte. For the query `dog chasing ball`, neither note has a lexical match. A separate hash workspace supplies the negative control.
+
+| Promoted note | CLI search result | Independent ONNX score | Hash query against the same stored vectors |
+| --- | ---: | ---: | --- |
+| a puppy plays in the garden | First, 381 | 381 | Below retrieval threshold |
+| a train stops at the railway station | Below retrieval threshold | 103 | Below retrieval threshold |
+
+The search cutoff is 150 points for notes without a lexical match. The old pooling rule included padding and ranked the train first at 743, ahead of the puppy at 718. MiniLM now averages the token rows selected by the attention mask, then normalizes the result. For this query, five of the 256 rows contribute, including the two special tokens. [Model's reference pooling](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/blob/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/README.md#usage-huggingface-transformers)
+
+### Upgrade an existing ONNX workspace
+
+Stop the old daemon, configure the same local model, vocabulary and runtime, and set `IDENTITY_EMBEDDING_RUNTIME=onnx`. Open the workspace with the updated binary, for example with `identityd --root <workspace> memory-stats`. On the first open, Identity re-embeds each node from its stored text and records the pooling version. Allow time for one local inference per node. Node IDs and graph edges are preserved.
+
+The SQLite vector updates and pooling version commit together. If a note cannot be read or embedded, fix the reported error and retry the same command. Identity reconciles the vector mirrors from SQLite before serving the workspace. A populated, upgraded workspace requires the updated binary.
+
+### Reproduce the check
+
+Run from the repository root with Python, NumPy and Python ONNX Runtime available. The paths below use a Git-ignored directory for the local assets. Place the model's `onnx/model.onnx` and `vocab.txt` there, together with a native ONNX Runtime CPU library matching the Rust executable's architecture. The verified ONNX file has SHA-256 `6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452`.
+
+```powershell
+cargo build --locked --release -p identityd --features onnx-runtime --target-dir target/phase1-onnx
+$exe = (Resolve-Path target/phase1-onnx/release/identityd.exe).Path
+$assets = (Resolve-Path target/phase1-onnx/assets).Path
+$env:IDENTITY_EMBEDDING_MODEL_PATH = Join-Path $assets 'model.onnx'
+$env:IDENTITY_TOKENIZER_VOCAB_PATH = Join-Path $assets 'vocab.txt'
+$env:ORT_DYLIB_PATH = Join-Path $assets 'onnxruntime.dll'
+if (-not (Test-Path -LiteralPath ($env:IDENTITY_EMBEDDING_MODEL_PATH + '.identity.json'))) {
+    & $exe --root (Join-Path $assets 'setup') embedding-manifest-write --model-path $env:IDENTITY_EMBEDDING_MODEL_PATH --model-id all-MiniLM-L6-v2
+}
+python scripts/verify-onnx-pipeline.py $exe
+```
+
+The [verifier](../scripts/verify-onnx-pipeline.py) selects the runtime separately for each child process and removes its temporary workspaces on exit. To test an upgrade from a fresh clone, check out `c899ebed03a2817b63310e9cfc36d3ad96077189` in a separate directory and run `cargo build --locked --release -p identityd --features onnx-runtime` there. Pass that build's `target/release/identityd.exe` to the verifier with `--legacy-identityd`. The upgrade run checks rollback after an unreadable note, successful retry, and promotion of a new note alongside the upgraded vectors. [Pre-migration source](https://github.com/FiNdAlMkSkInDaL/Identity/tree/c899ebed03a2817b63310e9cfc36d3ad96077189)
 
 ## 1. System Topology
 

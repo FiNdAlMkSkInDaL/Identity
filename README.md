@@ -18,7 +18,7 @@ Rust daemon `identityd` in `crates/identityd`:
 - `Ctrl+Shift+I` style context injection (sanitized clipboard block)  
 - Explicit agent “delta” write-back commands (not an ambient spy)
 
-Default embedding path is a **prototype hash embedding**. Real ONNX is feature-gated and not the default until it’s proven.
+The default embedding is a **prototype hash embedding**. The opt-in ONNX path uses MiniLM's attention mask when averaging token vectors for promotion and search. Existing ONNX workspaces rebuild their vectors on first open with the matching model. [Verification and upgrade instructions](docs/local-vector-synthesis-architecture.md#real-model-onnx-check)
 
 ## Quick start
 

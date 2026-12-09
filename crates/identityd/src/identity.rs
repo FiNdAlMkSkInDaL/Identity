@@ -6,13 +6,15 @@ use crate::delta::{
     is_allowed_agent_delta_review_category, normalize_agent_delta_source,
 };
 use crate::embedding::{
-    from_le_bytes, EmbeddingArtifactHealth, EmbeddingEngine, EmbeddingRuntimeInfo, EMBEDDING_DIM,
+    from_le_bytes, to_le_bytes, EmbeddingArtifactHealth, EmbeddingEngine, EmbeddingRuntimeInfo,
+    EMBEDDING_DIM, EMBEDDING_MODEL_ID, EMBEDDING_RUNTIME_HASH, EMBEDDING_RUNTIME_ONNX,
 };
 use crate::transit::CleanedEvent;
 use crate::vector_store::{VectorStore, VectorStoreError};
 use crate::workspace::IdentityPaths;
 use rusqlite::{
-    functions::FunctionFlags, params, params_from_iter, types::Value, Connection, OptionalExtension,
+    functions::FunctionFlags, params, params_from_iter, types::Value, Connection,
+    OptionalExtension, Transaction, TransactionBehavior,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,6 +36,15 @@ const UNMATCHABLE_AGENT_DELTA_STATE_FILTER: &str = "\0";
 const UNMATCHABLE_AGENT_DELTA_REVIEW_CATEGORY_FILTER: &str = "\0";
 const UNMATCHABLE_AGENT_DELTA_NODE_ID_FILTER: &str = "\0";
 const UNMATCHABLE_AGENT_DELTA_RELATIONSHIP_FILTER: &str = "\0";
+const ONNX_POOLING: &str = "attention-mask-mean-v1";
+
+fn stored_embedding_id(embedding: &EmbeddingEngine) -> String {
+    if embedding.runtime() == EMBEDDING_RUNTIME_ONNX {
+        format!("onnx:{ONNX_POOLING}:{}", embedding.model_id())
+    } else {
+        embedding.model_id().to_string()
+    }
+}
 
 #[derive(Debug)]
 pub struct MemoryNode {
@@ -257,10 +268,18 @@ impl IdentityStore {
     pub fn open(paths: &IdentityPaths) -> Result<Self, IdentityError> {
         let requested_embedding = EmbeddingEngine::new();
         let backend = SqliteMemoryBackend::open(paths)?;
-        let embedding = backend.select_embedding_engine(requested_embedding)?;
-        backend.migrate_embedding_metadata(&embedding)?;
-        let vector_store = VectorStore::open(paths, embedding.model_id(), embedding.dimension())?;
+        let embedding = backend.configure_embedding(requested_embedding)?;
+        // SQLite has committed the complete new space before any old mirror is replaced.
+        // Another open after an interrupted sync will compare and restore each blob.
+        let sync = Transaction::new_unchecked(&backend.conn, TransactionBehavior::Immediate)?;
+        backend.check_embedding_id(&embedding)?;
+        let vector_store = VectorStore::open(
+            paths,
+            &stored_embedding_id(&embedding),
+            embedding.dimension(),
+        )?;
         backend.sync_vector_store(&vector_store, &embedding)?;
+        sync.commit()?;
         Ok(Self {
             backend,
             embedding,
@@ -276,7 +295,7 @@ impl IdentityStore {
         let created_at_ms = now_ms()?;
         let summary = summarize_capture(&cleaned.source, &cleaned.cleaned_content);
         let structured_attributes = capture_attributes(&cleaned.source, &cleaned.cleaned_content);
-        let vector_embedding = self.embedding.encode_bytes(&cleaned.cleaned_content);
+        let vector_embedding = to_le_bytes(&self.embedding.try_embed(&cleaned.cleaned_content)?);
         let classification = classify_capture(&cleaned.source);
 
         let record = MemoryRecord {
@@ -591,7 +610,7 @@ impl IdentityStore {
             return Ok(Vec::new());
         }
 
-        let query_embedding = self.embedding.embed(query);
+        let query_embedding = self.embedding.try_embed(query)?;
         let candidates =
             self.backend
                 .list_recent_with_embeddings(500, &self.embedding, &self.vector_store)?;
@@ -633,7 +652,10 @@ impl IdentityStore {
     }
 
     pub fn embedding_runtime_info(&self) -> EmbeddingRuntimeInfo {
-        self.embedding.runtime_info()
+        EmbeddingRuntimeInfo {
+            model_id: stored_embedding_id(&self.embedding),
+            ..self.embedding.runtime_info()
+        }
     }
 
     pub fn embedding_artifact_health(&self) -> EmbeddingArtifactHealth {
@@ -742,34 +764,127 @@ impl SqliteMemoryBackend {
         &self,
         requested: EmbeddingEngine,
     ) -> Result<EmbeddingEngine, IdentityError> {
-        let Some(stored_model_id) = self.meta_value("embedding_model_id")? else {
-            return Ok(requested);
-        };
-
-        if stored_model_id == requested.model_id() {
+        let pooling = self.meta_value("embedding_pooling")?;
+        if let Some(unknown) = pooling.as_deref().filter(|&value| value != ONNX_POOLING) {
+            return Err(IdentityError::EmbeddingModelMismatch(format!(
+                "unsupported stored embedding pooling policy '{unknown}'"
+            )));
+        }
+        if self.node_count()? == 0 {
             return Ok(requested);
         }
-
-        let node_count = self.node_count()?;
-
-        if node_count == 0 {
-            return Ok(requested);
-        }
-
-        if stored_model_id == crate::embedding::EMBEDDING_MODEL_ID {
+        let runtime = self.meta_value("embedding_runtime")?;
+        let model_id = self.meta_value("embedding_model_id")?;
+        if pooling.is_none()
+            && runtime
+                .as_deref()
+                .is_none_or(|s| s == EMBEDDING_RUNTIME_HASH)
+            && model_id
+                .as_deref()
+                .is_none_or(|id| id == EMBEDDING_MODEL_ID)
+        {
             return Ok(EmbeddingEngine::hash());
         }
-
+        if requested.runtime() == EMBEDDING_RUNTIME_ONNX
+            && runtime
+                .as_deref()
+                .is_none_or(|s| s == EMBEDDING_RUNTIME_ONNX)
+        {
+            let expected = if pooling.is_some() {
+                stored_embedding_id(&requested)
+            } else {
+                requested.model_id().to_owned()
+            };
+            if model_id.as_deref() == Some(expected.as_str()) {
+                return Ok(requested);
+            }
+        }
+        let stored_model_id = model_id.as_deref().unwrap_or("unknown");
         Err(IdentityError::EmbeddingModelMismatch(format!(
             "identity.me was embedded with model '{stored_model_id}', but active model '{}' was requested; explicit local re-embedding is required before switching runtimes",
             requested.model_id()
         )))
     }
 
-    fn migrate_embedding_metadata(&self, embedding: &EmbeddingEngine) -> Result<(), IdentityError> {
-        self.set_meta_value("embedding_model_id", embedding.model_id())?;
+    fn configure_embedding(
+        &self,
+        requested: EmbeddingEngine,
+    ) -> Result<EmbeddingEngine, IdentityError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let embedding = self.select_embedding_engine(requested)?;
+        let stored_id = stored_embedding_id(&embedding);
+        let connection_id = stored_id.clone();
+        self.conn.create_scalar_function(
+            "identity_embedding_space",
+            0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+            move |_| Ok(connection_id.clone()),
+        )?;
+
+        if embedding.runtime() == EMBEDDING_RUNTIME_ONNX {
+            if self.meta_value("embedding_pooling")?.is_none() {
+                // Legacy ONNX rows may include per-call hash fallbacks. Rebuild every
+                // row from the same plaintext input promotion originally embedded.
+                let mut rows_stmt =
+                    tx.prepare("SELECT id, raw_text FROM memory_nodes ORDER BY id")?;
+                let mut rows = rows_stmt.query([])?;
+                let mut update =
+                    tx.prepare("UPDATE memory_nodes SET vector_embedding = ?1 WHERE id = ?2")?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let raw_text: String = row.get(1)?;
+                    let bytes = to_le_bytes(&embedding.try_embed(&unprotect_text(&raw_text)?)?);
+                    update.execute(params![bytes, id])?;
+                }
+            }
+            self.set_meta_value("embedding_pooling", ONNX_POOLING)?;
+            // The persistent guards also reject older clients which lack this function.
+            // The temporary guards fence this connection even if an empty ledger switches
+            // back to hash and removes its persistent guards for older hash clients.
+            for schema in ["main", "temp"] {
+                tx.execute_batch(&format!("
+                    CREATE TRIGGER IF NOT EXISTS {schema}.embedding_space_insert BEFORE INSERT ON main.memory_nodes
+                    WHEN identity_embedding_space() IS NOT (SELECT value FROM main.store_metadata WHERE key = 'embedding_model_id')
+                    BEGIN SELECT RAISE(ABORT, 'incompatible embedding space'); END;
+                    CREATE TRIGGER IF NOT EXISTS {schema}.embedding_space_update BEFORE UPDATE OF vector_embedding ON main.memory_nodes
+                    WHEN identity_embedding_space() IS NOT (SELECT value FROM main.store_metadata WHERE key = 'embedding_model_id')
+                    BEGIN SELECT RAISE(ABORT, 'incompatible embedding space'); END;
+                "))?;
+            }
+            tx.execute_batch("
+                CREATE TRIGGER IF NOT EXISTS main.embedding_space_metadata BEFORE UPDATE OF value ON main.store_metadata
+                WHEN OLD.key = 'embedding_model_id' AND NEW.value IS NOT identity_embedding_space()
+                BEGIN SELECT RAISE(ABORT, 'incompatible embedding space'); END;
+            ")?;
+        } else {
+            tx.execute_batch(
+                "
+                DROP TRIGGER IF EXISTS main.embedding_space_insert;
+                DROP TRIGGER IF EXISTS main.embedding_space_update;
+                DROP TRIGGER IF EXISTS main.embedding_space_metadata;
+            ",
+            )?;
+            tx.execute(
+                "DELETE FROM store_metadata WHERE key = 'embedding_pooling'",
+                [],
+            )?;
+        }
+        self.set_meta_value("embedding_model_id", &stored_id)?;
         self.set_meta_value("embedding_runtime", embedding.runtime())?;
-        self.set_meta_value("embedding_dim", &embedding.dimension().to_string())
+        self.set_meta_value("embedding_dim", &embedding.dimension().to_string())?;
+        tx.commit()?;
+        Ok(embedding)
+    }
+
+    fn check_embedding_id(&self, embedding: &EmbeddingEngine) -> Result<(), IdentityError> {
+        if self.meta_value("embedding_model_id")?.as_deref()
+            != Some(&stored_embedding_id(embedding))
+        {
+            return Err(IdentityError::EmbeddingModelMismatch(
+                "workspace embedding space changed; reopen the workspace".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn insert_memory_record(&self, record: &MemoryRecord) -> Result<i64, IdentityError> {
@@ -872,14 +987,14 @@ impl SqliteMemoryBackend {
         for (id, bytes) in vectors {
             let primary_ready = vector_store
                 .read_primary(id)?
-                .map(|primary| primary.len() == bytes.len())
+                .map(|primary| primary == bytes)
                 .unwrap_or(false);
 
             let mirror_needed = cfg!(feature = "lancedb-backend");
             let mirror_ready = if mirror_needed {
                 vector_store
                     .read_mirror(id)?
-                    .map(|mirror| mirror.len() == bytes.len())
+                    .map(|mirror| mirror == bytes)
                     .unwrap_or(false)
             } else {
                 true
@@ -965,6 +1080,8 @@ impl SqliteMemoryBackend {
         embedding: &EmbeddingEngine,
         vector_store: &VectorStore,
     ) -> Result<Vec<MemoryCandidate>, IdentityError> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.check_embedding_id(embedding)?;
         let mut statement = self.conn.prepare(
             "SELECT id, node_uid, cleaned_event_id, source, domain_context, entity_type, summary, structured_attributes, raw_text, content_hash, created_at_ms, created_at_utc, last_accessed_ms, last_accessed_utc
              FROM memory_nodes
@@ -978,11 +1095,17 @@ impl SqliteMemoryBackend {
         while let Some(row) = rows.next()? {
             let node = decrypt_memory_node(map_memory_node(row)?)?;
             let stored_blob = vector_store.read(node.id)?;
-            let embedding = embedding.resolve_bytes(stored_blob.as_deref(), None, &node.raw_text);
+            let embedding = match stored_blob.as_deref().and_then(from_le_bytes) {
+                Some(vector) => vector,
+                None => embedding.try_embed(&node.raw_text)?,
+            };
 
             candidates.push(MemoryCandidate { node, embedding });
         }
 
+        drop(rows);
+        drop(statement);
+        tx.commit()?;
         Ok(candidates)
     }
 
@@ -1106,7 +1229,7 @@ impl SqliteMemoryBackend {
 
         for (id, raw_text) in &repairs {
             let plaintext = unprotect_text(raw_text)?;
-            let vector_embedding = embedding.encode_bytes(&plaintext);
+            let vector_embedding = to_le_bytes(&embedding.try_embed(&plaintext)?);
             self.conn.execute(
                 "UPDATE memory_nodes
                  SET vector_embedding = ?1
@@ -1265,7 +1388,7 @@ impl SqliteMemoryBackend {
 
             if vector_bytes != expected_vector_bytes {
                 let raw_text = unprotect_text(&raw_text)?;
-                let vector_embedding = embedding.encode_bytes(&raw_text);
+                let vector_embedding = to_le_bytes(&embedding.try_embed(&raw_text)?);
                 self.conn.execute(
                     "UPDATE memory_nodes SET vector_embedding = ?1 WHERE id = ?2",
                     params![&vector_embedding, id],
@@ -6008,7 +6131,7 @@ mod tests {
     }
 
     #[test]
-    fn reopening_identity_store_backfills_missing_vector_store_files() {
+    fn reopening_identity_store_restores_missing_and_stale_vector_store_files() {
         let root = std::env::temp_dir().join(format!(
             "identity-vector-store-backfill-test-{}",
             SystemTime::now()
@@ -6048,11 +6171,11 @@ mod tests {
             .join(format!("node-{node_id:020}.f32le"));
         let mirror = reopened.vector_mirror_health().unwrap();
 
-        assert!(restored.is_some());
-        assert_eq!(restored.unwrap().len(), crate::embedding::EMBEDDING_DIM * 4);
+        let restored = restored.unwrap();
+        assert_eq!(restored.len(), crate::embedding::EMBEDDING_DIM * 4);
         assert!(mirror_path.exists());
         assert_eq!(
-            fs::metadata(mirror_path).unwrap().len(),
+            fs::metadata(&mirror_path).unwrap().len(),
             (crate::embedding::EMBEDDING_DIM * 4) as u64
         );
         assert_eq!(mirror.primary_mirrored_count, 1);
@@ -6060,6 +6183,13 @@ mod tests {
         assert!(mirror.is_ready());
 
         drop(reopened);
+        // Simulate an interrupted mirror refresh with a full-length but obsolete vector.
+        let mut stale = restored.clone();
+        stale[0] ^= 0xff;
+        fs::write(&mirror_path, stale).unwrap();
+        let repaired = IdentityStore::open(&paths).unwrap();
+        assert_eq!(fs::read(&mirror_path).unwrap(), restored);
+        drop(repaired);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6136,7 +6266,17 @@ mod tests {
         drop(store);
 
         let backend = SqliteMemoryBackend::open(&paths).unwrap();
-        let requested = EmbeddingEngine::from_active_health(
+        let selected = backend.select_embedding_engine(test_onnx_engine()).unwrap();
+
+        assert_eq!(selected.model_id(), EMBEDDING_MODEL_ID);
+        assert_eq!(selected.runtime(), EMBEDDING_RUNTIME_HASH);
+
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn test_onnx_engine() -> EmbeddingEngine {
+        EmbeddingEngine::from_active_health(
             &ActiveEmbeddingHealth {
                 env_var: EMBEDDING_RUNTIME_ENV,
                 requested_runtime: EMBEDDING_RUNTIME_ONNX.to_string(),
@@ -6158,13 +6298,128 @@ mod tests {
                 manifest_embedding_dim: Some(EMBEDDING_DIM),
                 status: "ready",
             },
+        )
+    }
+
+    #[test]
+    fn switching_an_empty_store_to_onnx_fences_stale_readers_and_vector_writers() {
+        let root = std::env::temp_dir().join(format!(
+            "identity-embedding-space-{}",
+            super::generate_node_uid().unwrap()
+        ));
+        let paths = IdentityPaths::from_root(root.clone());
+        paths.ensure().unwrap();
+        let stale = IdentityStore::open(&paths).unwrap();
+        let legacy = rusqlite::Connection::open(&paths.identity_db).unwrap();
+        let backend = SqliteMemoryBackend::open(&paths).unwrap();
+        backend.configure_embedding(test_onnx_engine()).unwrap();
+
+        assert!(stale
+            .search("puppy", 2)
+            .unwrap_err()
+            .to_string()
+            .contains("embedding space changed"));
+        assert!(stale.export_recent_protocol_json(2).is_err());
+        let stale_write = stale
+            .insert_memory_from_cleaned(&CleanedEvent {
+                id: 1,
+                captured_event_id: 1,
+                source: "manual".into(),
+                cleaned_content: "puppy".into(),
+                content_hash: "hash".into(),
+                cleaned_at_ms: 1,
+                promoted_at_ms: None,
+            })
+            .unwrap_err();
+        assert!(stale_write
+            .to_string()
+            .contains("incompatible embedding space"));
+        assert_eq!(backend.node_count().unwrap(), 0);
+        let legacy_write = legacy
+            .execute("UPDATE memory_nodes SET vector_embedding = NULL", [])
+            .unwrap_err();
+        assert!(legacy_write
+            .to_string()
+            .contains("identity_embedding_space"));
+        let legacy_meta = legacy
+            .execute(
+                "UPDATE store_metadata SET value = 'old' WHERE key = 'embedding_model_id'",
+                [],
+            )
+            .unwrap_err();
+        assert!(legacy_meta.to_string().contains("identity_embedding_space"));
+
+        backend
+            .set_meta_value("embedding_pooling", "future-policy")
+            .unwrap();
+        assert!(matches!(
+            backend.configure_embedding(test_onnx_engine()),
+            Err(super::IdentityError::EmbeddingModelMismatch(_))
+        ));
+        assert_eq!(
+            backend.meta_value("embedding_pooling").unwrap().as_deref(),
+            Some("future-policy")
         );
-        let selected = backend.select_embedding_engine(requested).unwrap();
-
-        assert_eq!(selected.model_id(), EMBEDDING_MODEL_ID);
-        assert_eq!(selected.runtime(), EMBEDDING_RUNTIME_HASH);
-
+        drop(stale);
+        drop(legacy);
         drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_onnx_store_can_return_to_hash_without_locking_out_older_hash_clients() {
+        let root = std::env::temp_dir().join(format!(
+            "identity-empty-onnx-to-hash-{}",
+            super::generate_node_uid().unwrap()
+        ));
+        let paths = IdentityPaths::from_root(root.clone());
+        paths.ensure().unwrap();
+        let stale_onnx = SqliteMemoryBackend::open(&paths).unwrap();
+        stale_onnx.configure_embedding(test_onnx_engine()).unwrap();
+
+        let hash = IdentityStore::open(&paths).unwrap();
+        let id = hash
+            .insert_memory_from_cleaned(&CleanedEvent {
+                id: 1,
+                captured_event_id: 1,
+                source: "manual".into(),
+                cleaned_content: "a hash note".into(),
+                content_hash: "hash".into(),
+                cleaned_at_ms: 1,
+                promoted_at_ms: None,
+            })
+            .unwrap();
+
+        // A legacy hash connection has no identity_embedding_space function.
+        let legacy = rusqlite::Connection::open(&paths.identity_db).unwrap();
+        let update_vector =
+            "UPDATE memory_nodes SET vector_embedding = vector_embedding WHERE id = ?1";
+        assert_eq!(legacy.execute(update_vector, [id]).unwrap(), 1);
+        assert_eq!(
+            legacy
+                .execute(
+                    "UPDATE store_metadata SET value = ?1 WHERE key = 'embedding_model_id'",
+                    [EMBEDDING_MODEL_ID],
+                )
+                .unwrap(),
+            1
+        );
+        assert!(stale_onnx
+            .conn
+            .execute(update_vector, [id])
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible embedding space"));
+        assert!(stale_onnx
+            .conn
+            .execute("INSERT INTO memory_nodes DEFAULT VALUES", [])
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible embedding space"));
+
+        drop(stale_onnx);
+        drop(hash);
+        drop(legacy);
         fs::remove_dir_all(root).unwrap();
     }
 

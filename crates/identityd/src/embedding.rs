@@ -177,13 +177,24 @@ impl EmbeddingEngine {
     }
 
     pub fn runtime_info(&self) -> EmbeddingRuntimeInfo {
+        let (runtime_kind, runtime_status, acceleration, quantization) =
+            if self.runtime == EMBEDDING_RUNTIME_ONNX {
+                (EMBEDDING_RUNTIME_ONNX, "selected", "cpu", "model-dependent")
+            } else {
+                (
+                    EMBEDDING_RUNTIME_KIND,
+                    EMBEDDING_RUNTIME_STATUS,
+                    EMBEDDING_ACCELERATION,
+                    EMBEDDING_QUANTIZATION,
+                )
+            };
         EmbeddingRuntimeInfo {
             model_id: self.model_id().to_string(),
             dimension: self.dimension(),
-            runtime_kind: EMBEDDING_RUNTIME_KIND,
-            runtime_status: EMBEDDING_RUNTIME_STATUS,
-            acceleration: EMBEDDING_ACCELERATION,
-            quantization: EMBEDDING_QUANTIZATION,
+            runtime_kind,
+            runtime_status,
+            acceleration,
+            quantization,
             onnx_model_path_configured: std::env::var_os(EMBEDDING_ONNX_MODEL_PATH_ENV)
                 .map(|path| !path.is_empty())
                 .unwrap_or(false)
@@ -207,14 +218,16 @@ impl EmbeddingEngine {
         active_embedding_health()
     }
 
-    pub fn embed(&self, text: &str) -> [f32; EMBEDDING_DIM] {
+    pub fn try_embed(&self, text: &str) -> std::io::Result<[f32; EMBEDDING_DIM]> {
         if self.runtime == EMBEDDING_RUNTIME_ONNX {
-            if let Ok(run) = try_onnx_embed(text) {
-                return run.embedding;
-            }
+            return try_onnx_embed(text).map(|run| run.embedding);
         }
 
-        embed_text(text)
+        Ok(embed_text(text))
+    }
+
+    pub fn embed(&self, text: &str) -> [f32; EMBEDDING_DIM] {
+        self.try_embed(text).unwrap_or_else(|_| embed_text(text))
     }
 
     pub fn encode_bytes(&self, text: &str) -> Vec<u8> {
@@ -778,8 +791,9 @@ fn run_onnx_embedding_session(
         ));
     }
 
-    let (_shape, output) = outputs[0].try_extract_tensor::<f32>().map_err(io_other)?;
-    let (embedding, pooled_rows) = pool_output_to_embedding(output)?;
+    let (shape, output) = outputs[0].try_extract_tensor::<f32>().map_err(io_other)?;
+    let (embedding, pooled_rows) =
+        pool_output_to_embedding(output, shape, &tokenized.attention_mask)?;
 
     Ok(OnnxEmbeddingRun {
         model_path: model_path.to_string_lossy().into_owned(),
@@ -807,35 +821,74 @@ fn run_onnx_embedding_session(
 
 pub fn pool_output_to_embedding(
     output: &[f32],
+    shape: &[i64],
+    attention_mask: &[i64],
 ) -> Result<([f32; EMBEDDING_DIM], usize), std::io::Error> {
-    if output.len() < EMBEDDING_DIM || !output.len().is_multiple_of(EMBEDDING_DIM) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "ONNX embedding output has {} floats; expected a multiple of {EMBEDDING_DIM}",
-                output.len()
-            ),
+    use std::io::{Error, ErrorKind};
+    const WIDTH: i64 = EMBEDDING_DIM as i64;
+
+    // Some exports produce a sentence vector directly, with an optional batch axis.
+    if matches!(shape, [WIDTH] | [1, WIDTH]) {
+        let embedding: [f32; EMBEDDING_DIM] = output.try_into().map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidData,
+                "ONNX sentence vector has the wrong length",
+            )
+        })?;
+        return normalize_onnx_embedding(embedding, 1);
+    }
+
+    let tokens = attention_mask.len() as i64;
+    if !(shape == [1, tokens, WIDTH] || shape == [tokens, WIDTH])
+        || attention_mask.len().checked_mul(EMBEDDING_DIM) != Some(output.len())
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("ONNX token embedding shape {shape:?} is incompatible with {tokens} tokens and width {WIDTH}"),
         ));
     }
 
-    let rows = output.len() / EMBEDDING_DIM;
     let mut embedding = [0.0; EMBEDDING_DIM];
-
-    for row in output.chunks_exact(EMBEDDING_DIM) {
-        for (index, value) in row.iter().enumerate() {
-            embedding[index] += *value;
+    let mut pooled_rows = 0;
+    for (row, &mask) in output.chunks_exact(EMBEDDING_DIM).zip(attention_mask) {
+        match mask {
+            0 => continue,
+            1 => pooled_rows += 1,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "attention mask must be binary",
+                ))
+            }
+        }
+        for (sum, value) in embedding.iter_mut().zip(row) {
+            *sum += value;
         }
     }
 
-    if rows > 1 {
-        let scale = 1.0 / rows as f32;
-        for value in &mut embedding {
-            *value *= scale;
-        }
+    if pooled_rows == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "attention mask selects no tokens",
+        ));
     }
+    for value in &mut embedding {
+        *value /= pooled_rows as f32;
+    }
+    normalize_onnx_embedding(embedding, pooled_rows)
+}
 
-    normalize(&mut embedding);
-    Ok((embedding, rows))
+fn normalize_onnx_embedding(
+    mut embedding: [f32; EMBEDDING_DIM],
+    pooled_rows: usize,
+) -> std::io::Result<([f32; EMBEDDING_DIM], usize)> {
+    if !normalize(&mut embedding) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ONNX embedding must have a finite, nonzero magnitude",
+        ));
+    }
+    Ok((embedding, pooled_rows))
 }
 
 fn validate_token_limit(max_tokens: usize) -> Result<(), std::io::Error> {
@@ -1471,14 +1524,15 @@ fn tokens(input: &str) -> impl Iterator<Item = &str> {
         .filter(|token| token.len() >= 3)
 }
 
-fn normalize(vector: &mut [f32; EMBEDDING_DIM]) {
+fn normalize(vector: &mut [f32; EMBEDDING_DIM]) -> bool {
     let magnitude = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if magnitude == 0.0 {
-        return;
+    if magnitude == 0.0 || !magnitude.is_finite() {
+        return false;
     }
     for value in vector {
         *value /= magnitude;
     }
+    true
 }
 
 #[inline]
@@ -1530,8 +1584,8 @@ mod tests {
     }
 
     #[test]
-    fn embedding_engine_reports_runtime_boundary_metadata() {
-        let engine = EmbeddingEngine::new();
+    fn embedding_engine_reports_hash_runtime_metadata() {
+        let engine = EmbeddingEngine::hash();
         let info = engine.runtime_info();
         assert_eq!(info.model_id, EMBEDDING_MODEL_ID);
         assert_eq!(info.dimension, EMBEDDING_DIM);
@@ -1540,6 +1594,21 @@ mod tests {
         assert_eq!(info.acceleration, EMBEDDING_ACCELERATION);
         assert_eq!(info.quantization, EMBEDDING_QUANTIZATION);
         assert_eq!(engine.blob_len(), EMBEDDING_DIM * 4);
+    }
+
+    #[test]
+    fn embedding_engine_reports_onnx_runtime_metadata() {
+        let engine = EmbeddingEngine {
+            runtime: super::EMBEDDING_RUNTIME_ONNX,
+            model_id: "test-model".to_string(),
+        };
+        let info = engine.runtime_info();
+        assert_eq!(info.model_id, "test-model");
+        assert_eq!(info.dimension, EMBEDDING_DIM);
+        assert_eq!(info.runtime_kind, "onnx");
+        assert_eq!(info.runtime_status, "selected");
+        assert_eq!(info.acceleration, "cpu");
+        assert_eq!(info.quantization, "model-dependent");
     }
 
     #[test]
@@ -1627,15 +1696,60 @@ mod tests {
     }
 
     #[test]
-    fn pools_onnx_output_rows_into_normalized_embedding() {
-        let mut output = vec![0.0; EMBEDDING_DIM * 2];
-        output[0] = 1.0;
-        output[EMBEDDING_DIM] = 1.0;
-        let (embedding, rows) = super::pool_output_to_embedding(&output).unwrap();
-        assert_eq!(rows, 2);
-        assert_eq!(embedding[0], 1.0);
-        assert!(embedding[1..].iter().all(|value| *value == 0.0));
-        assert!(super::pool_output_to_embedding(&output[..EMBEDDING_DIM - 1]).is_err());
+    fn onnx_pooling_averages_only_tokens_selected_by_the_attention_mask() {
+        let width = EMBEDDING_DIM as i64;
+        let mut output = vec![0.0; EMBEDDING_DIM * 3];
+        output[0] = 3.0;
+        output[EMBEDDING_DIM] = 1000.0;
+        output[EMBEDDING_DIM + 1] = f32::NAN;
+        output[EMBEDDING_DIM * 2 + 1] = 4.0;
+        for shape in [&[1, 3, width][..], &[3, width]] {
+            let (embedding, rows) =
+                super::pool_output_to_embedding(&output, shape, &[1, 0, 1]).unwrap();
+            assert_eq!(rows, 2);
+            assert_eq!(&embedding[..2], &[0.6, 0.8]);
+            assert!(embedding[2..].iter().all(|value| *value == 0.0));
+        }
+    }
+
+    #[test]
+    fn onnx_pooling_preserves_model_pooled_sentence_vector() {
+        let width = EMBEDDING_DIM as i64;
+        let mut output = [0.0; EMBEDDING_DIM];
+        output[0] = 3.0;
+        output[1] = 4.0;
+        for shape in [&[width][..], &[1, width]] {
+            let (embedding, rows) =
+                super::pool_output_to_embedding(&output, shape, &[1, 1, 0]).unwrap();
+            assert_eq!(rows, 1);
+            assert_eq!(&embedding[..2], &[0.6, 0.8]);
+        }
+    }
+
+    #[test]
+    fn onnx_pooling_rejects_vectors_with_invalid_magnitudes() {
+        let width = EMBEDDING_DIM as i64;
+        for value in [0.0, f32::NAN, f32::INFINITY, f32::MAX] {
+            let mut output = [0.0; EMBEDDING_DIM];
+            output[0] = value;
+            for shape in [&[1, width][..], &[1, 1, width]] {
+                let error = super::pool_output_to_embedding(&output, shape, &[1]).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn onnx_pooling_rejects_misaligned_outputs_and_invalid_token_masks() {
+        let width = EMBEDDING_DIM as i64;
+        let output = vec![1.0; EMBEDDING_DIM * 2];
+        for shape in [[2, 1, width], [1, 1, width], [1, 2, width - 1]] {
+            assert!(super::pool_output_to_embedding(&output, &shape, &[1, 0]).is_err());
+        }
+        assert!(super::pool_output_to_embedding(&output[1..], &[1, 2, width], &[1, 0]).is_err());
+        for mask in [[0, 0], [1, 2]] {
+            assert!(super::pool_output_to_embedding(&output, &[1, 2, width], &mask).is_err());
+        }
     }
 
     #[test]
