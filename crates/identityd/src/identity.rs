@@ -2,8 +2,8 @@ use crate::crypto::{
     is_protected_text, protect_text, unprotect_text, CryptoError, PROTECTED_PREFIX,
 };
 use crate::delta::{
-    is_allowed_agent_delta_outcome_state, is_allowed_agent_delta_review_category,
-    normalize_agent_delta_source,
+    agent_delta_entity_has_token, is_allowed_agent_delta_outcome_state,
+    is_allowed_agent_delta_review_category, normalize_agent_delta_source,
 };
 use crate::embedding::{
     from_le_bytes, EmbeddingArtifactHealth, EmbeddingEngine, EmbeddingRuntimeInfo, EMBEDDING_DIM,
@@ -11,7 +11,9 @@ use crate::embedding::{
 use crate::transit::CleanedEvent;
 use crate::vector_store::{VectorStore, VectorStoreError};
 use crate::workspace::IdentityPaths;
-use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use rusqlite::{
+    functions::FunctionFlags, params, params_from_iter, types::Value, Connection, OptionalExtension,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -720,6 +722,16 @@ impl SqliteMemoryBackend {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&paths.identity_db)?;
+        conn.create_scalar_function(
+            "agent_delta_relationship_label",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                Ok(agent_delta_export_relationship_type(
+                    ctx.get_raw(0).as_str()?,
+                ))
+            },
+        )?;
         let backend = Self { conn };
         backend.initialize_schema()?;
         backend.migrate_schema()?;
@@ -1517,7 +1529,8 @@ impl SqliteMemoryBackend {
                     OR (target.domain_context = 'agent.outcome' AND target.entity_type = 'AGENT_DELTA')
                    )
                AND (?2 IS NULL OR source.node_uid = ?2 OR target.node_uid = ?2)
-               AND (?3 IS NULL OR edge.relationship_type = ?3)",
+               AND (?3 IS NULL OR edge.relationship_type = ?3
+                    OR agent_delta_relationship_label(edge.relationship_type) = ?3)",
         );
         let mut values = vec![
             Value::Integer(limit as i64),
@@ -2280,8 +2293,7 @@ fn agent_delta_entity_values(content: &str) -> Vec<String> {
         })
     {
         let normalized = normalize_entity_filter(&entity);
-        if normalized.is_empty()
-            || !agent_delta_filter_has_ascii_token(&normalized)
+        if !agent_delta_entity_has_token(&normalized)
             || entities
                 .iter()
                 .any(|existing| normalize_entity_filter(existing) == normalized)
@@ -2419,10 +2431,7 @@ fn normalized_agent_delta_source_filter(value: Option<&str>) -> Option<String> {
 fn normalized_agent_delta_entity_filter(value: Option<&str>) -> Option<String> {
     let value = value?;
     let value = value.trim();
-    if value.is_empty() {
-        return Some(UNMATCHABLE_AGENT_DELTA_ENTITY_FILTER.to_string());
-    }
-    if !agent_delta_filter_has_ascii_token(value) {
+    if !agent_delta_entity_has_token(value) {
         return Some(UNMATCHABLE_AGENT_DELTA_ENTITY_FILTER.to_string());
     }
 

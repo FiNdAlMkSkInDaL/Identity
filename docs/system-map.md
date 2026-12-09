@@ -230,6 +230,10 @@ flowchart TD
 
 Global `--root <folder>` can be used before a command to run against an explicit Identity workspace root, which keeps tests and development runs out of the real `~/.identity` ledger.
 
+The agent-delta inspection commands (`list`, `show`, `stats`, `summary`, and `edges`) reject unsupported options and extra positional arguments before opening the workspace. Pass each filter value as a separate argument.
+
+A reviewed entity such as `東京` keeps its spelling in `show` and can be passed back to `--entity`. The `edges` command filters by the displayed relationship label before applying `--limit`, so `--relationship RELATED_TO` includes existing edges stored as `related-to`.
+
 | Command | Pipeline | Inputs | Writes | Current Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | `--help` / `-h` / `help` | CLI inspection | None | None | Prints command help before workspace setup, so asking for help does not create or touch the default Identity workspace. |

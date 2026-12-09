@@ -1,10 +1,40 @@
 # Bi-Directional State Synchronization and Feedback Loop Architecture: Identity
 
-This document proposes the architecture for solving the third major Identity challenge: capturing the outputs and side effects of agent execution and safely writing them back into the local `.me` state bank.
+Phase 3 lets a user record the outcome of an agent task in their local `.me` memory. The [Phase 3 V0 plan](#phase-3-v0-plan) tracks the current implementation.
 
-The goal is to make the `.me` file continuously evolve with the user's real-world actions while avoiding platform-owned memory, recursive ingestion loops, duplicate state, and vector bloat.
+## Phase 3 V0 plan
 
-For implementation sequencing, see the Phase 3 plan in [Engineering Roadmap](engineering-roadmap.md).
+The existing `agent-delta-*` commands preview, validate and commit a user-supplied outcome. A repeated commit reuses its public node ID. A changed attribute on the same entity can link the new outcome to the old one and record the conflict. The [system map](system-map.md#6-implemented-command-surface) lists the commands and their bounds.
+
+The default Windows build passes these three V0 checks.
+
+1. **Check the inspection commands.** Given matching and near-matching outcomes, `list`, `stats` and `summary` agree on which outcomes satisfy combined filters within the same limit. `show` retrieves one outcome by public ID. On a fresh workspace path, a filter unsupported by the chosen command produces an error before the workspace is created.
+2. **Round-trip the displayed values.** Regression tests cover committing a reviewed outcome with a non-Latin entity name, displaying that name and using it as an exact entity filter. They also cover an existing edge stored as `related-to` that can be retrieved by its displayed label `RELATED_TO` and public endpoint ID under a result limit.
+3. **Verify a write-back from preview to history.** The [runnable example](#run-the-write-back-example) checks the retry receipt, changes one attribute, and verifies the direction and endpoints of all four history edges.
+
+Sections 1–8 preserve the original architecture proposal. Its session watcher, model-assisted extraction and remote handshake were longer-term ideas. The V0 workflow begins with an outcome the user explicitly submits.
+
+### Run the write-back example
+
+From the repository root in Windows PowerShell, build the default release binary and run the [example script](../scripts/example-agent-delta-writeback.ps1).
+
+```powershell
+cargo build --locked --release -p identityd --target-dir target
+.\scripts\example-agent-delta-writeback.ps1
+```
+
+The script previews a reviewed JSON outcome for Orchard Project and validates that preview. It submits the same JSON twice with `agent-delta-commit --json`. The first receipt says `created`. The retry says `existing` and carries the same public node ID.
+
+The script then changes only `review_day` from `Monday` to `Tuesday`. The third receipt says `created` and carries a new ID. The script reads back both days with `agent-delta-show`, then uses `agent-delta-edges --node-id` to check each relationship against the two IDs from the receipts.
+
+| From | Relationship | To |
+| --- | --- | --- |
+| Tuesday | `SUPERSEDES` | Monday |
+| Tuesday | `ATTRIBUTE_CONFLICTS_WITH` | Monday |
+| Monday | `SUPERSEDED_BY` | Tuesday |
+| Monday | `ATTRIBUTE_REPLACED_BY` | Tuesday |
+
+Each run prints its receipts and verified edges, then removes its temporary workspace. A failed check stops the script with an error.
 
 ## 1. Closed-Loop Synchronization Paradigm
 
@@ -162,7 +192,7 @@ The feedback loop is powerful and must be constrained carefully.
 - User-confirmation gates should exist for sensitive categories such as finance, health, legal identity, and private communications.
 - The system should preserve historical state while allowing newer behavior to dominate retrieval.
 
-## 7. Prototype Build Path
+## 7. Historical Prototype Build Path
 
 1. Add a session-scoped watcher around a controlled local agent workflow.
 2. Capture mock API responses and browser-like action logs into a volatile buffer.

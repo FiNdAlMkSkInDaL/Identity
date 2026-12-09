@@ -195,6 +195,10 @@ pub fn agent_delta_validation_json(delta: &AgentDelta) -> Result<String, AgentDe
     Ok(serde_json::to_string_pretty(&output)?)
 }
 
+pub fn agent_delta_entity_has_token(value: &str) -> bool {
+    value.chars().any(char::is_alphanumeric)
+}
+
 pub fn is_allowed_agent_delta_outcome_state(value: &str) -> bool {
     ALLOWED_OUTCOME_STATES.iter().any(|state| *state == value)
 }

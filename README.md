@@ -46,6 +46,8 @@ cargo run -p identityd -- daemon --process-limit 10 --promote-limit 10 --idle-ms
 
 Or use `start-identity.cmd` / `start-identity-hidden.cmd` on Windows.
 
+To try explicit agent write-back in a temporary workspace, run the [reviewed outcome example](docs/bidirectional-state-synchronization-architecture.md#run-the-write-back-example).
+
 ## Layout
 
 | Path | What |

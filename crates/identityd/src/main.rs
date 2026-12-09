@@ -12,8 +12,8 @@ use identityd::context_builder::build_identity_context;
 use identityd::context_snapshot::{capture_context_snapshot, ContextSnapshot};
 use identityd::crypto::protection_backend;
 use identityd::delta::{
-    agent_delta_from_json, agent_delta_schema_json, agent_delta_validation_json,
-    extract_agent_delta, is_allowed_agent_delta_outcome_state,
+    agent_delta_entity_has_token, agent_delta_from_json, agent_delta_schema_json,
+    agent_delta_validation_json, extract_agent_delta, is_allowed_agent_delta_outcome_state,
     is_allowed_agent_delta_review_category, normalize_agent_delta_source,
 };
 use identityd::embedding::{
@@ -1695,34 +1695,63 @@ fn ensure_agent_delta_commit_allowed(
 }
 
 fn preflight_command_args(command: &str, args: &[String]) -> Result<(), Box<dyn Error>> {
-    match command {
-        "agent-delta-list" => {
-            read_agent_delta_limit_flag(args, "agent-delta-list", 10)?;
-            read_agent_delta_source_filter_flag(args, "agent-delta-list")?;
-            read_agent_delta_entity_filter_flag(args, "agent-delta-list")?;
-            read_agent_delta_state_filter_flag(args, "agent-delta-list")?;
-            read_agent_delta_review_category_filter_flag(args, "agent-delta-list")?;
+    let accepts_delta_filters = match command {
+        "agent-delta-list" | "agent-delta-stats" | "agent-delta-summary" | "agent-delta-edges" => {
+            true
         }
-        "agent-delta-stats" | "agent-delta-summary" => {
-            read_agent_delta_limit_flag(args, command, 100)?;
-            read_agent_delta_source_filter_flag(args, command)?;
-            read_agent_delta_entity_filter_flag(args, command)?;
-            read_agent_delta_state_filter_flag(args, command)?;
-            read_agent_delta_review_category_filter_flag(args, command)?;
+        "agent-delta-show" => false,
+        _ => return Ok(()),
+    };
+
+    let mut tokens = args.iter().map(String::as_str);
+    let mut saw_command = false;
+    while let Some(token) = tokens.next() {
+        match token {
+            name if name == command && !saw_command => {
+                saw_command = true;
+                continue;
+            }
+            "--review-only" if accepts_delta_filters => continue,
+            "--root" => {
+                read_required_optional_flag_value(args, command, "--root")?;
+            }
+            "--limit" if accepts_delta_filters => {
+                read_agent_delta_limit_flag(args, command, 0)?;
+            }
+            "--source" if accepts_delta_filters => {
+                read_agent_delta_source_filter_flag(args, command)?;
+            }
+            "--entity" if accepts_delta_filters => {
+                read_agent_delta_entity_filter_flag(args, command)?;
+            }
+            "--state" if accepts_delta_filters => {
+                read_agent_delta_state_filter_flag(args, command)?;
+            }
+            "--review-category" if accepts_delta_filters => {
+                read_agent_delta_review_category_filter_flag(args, command)?;
+            }
+            "--node-id" if command == "agent-delta-show" || command == "agent-delta-edges" => {
+                read_protocol_node_id_flag(args, command, false)?;
+            }
+            "--relationship" if command == "agent-delta-edges" => {
+                read_agent_delta_relationship_filter_flag(args, command)?;
+            }
+            option if option.starts_with('-') => {
+                if let Some((flag, _)) = option.split_once('=') {
+                    return Err(format!(
+                        "unsupported {flag}=value syntax for {command}. See --help"
+                    )
+                    .into());
+                }
+                return Err(format!("unsupported option {option} for {command}").into());
+            }
+            _ => return Err(format!("unexpected positional argument for {command}").into()),
         }
-        "agent-delta-show" => {
-            read_protocol_node_id_flag(args, "agent-delta-show", true)?;
-        }
-        "agent-delta-edges" => {
-            read_agent_delta_limit_flag(args, "agent-delta-edges", 50)?;
-            read_agent_delta_source_filter_flag(args, "agent-delta-edges")?;
-            read_agent_delta_entity_filter_flag(args, "agent-delta-edges")?;
-            read_agent_delta_state_filter_flag(args, "agent-delta-edges")?;
-            read_agent_delta_review_category_filter_flag(args, "agent-delta-edges")?;
-            read_protocol_node_id_flag(args, "agent-delta-edges", false)?;
-            read_agent_delta_relationship_filter_flag(args, "agent-delta-edges")?;
-        }
-        _ => {}
+        // Every option reaching this point consumed one validated value.
+        tokens.next();
+    }
+    if command == "agent-delta-show" && !has_flag(args, "--node-id") {
+        return Err(format!("missing required --node-id value for {command} command").into());
     }
 
     Ok(())
@@ -1773,7 +1802,7 @@ fn read_agent_delta_entity_filter_flag(
 ) -> Result<Option<String>, Box<dyn Error>> {
     read_required_optional_flag_value(args, command, "--entity")?
         .map(|entity| {
-            if !agent_delta_entity_filter_has_token(&entity) {
+            if !agent_delta_entity_has_token(&entity) {
                 return Err(format!("invalid --entity value for {command}: {entity}").into());
             }
             Ok(entity)
@@ -1965,13 +1994,6 @@ fn agent_delta_source_filter_has_token(value: &str) -> bool {
         .map(|_| &trimmed["agent-delta:".len()..])
         .unwrap_or(trimmed);
     label
-        .chars()
-        .any(|character| character.is_ascii_alphanumeric())
-}
-
-fn agent_delta_entity_filter_has_token(value: &str) -> bool {
-    value
-        .trim()
         .chars()
         .any(|character| character.is_ascii_alphanumeric())
 }
