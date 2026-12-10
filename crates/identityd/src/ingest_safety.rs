@@ -22,8 +22,8 @@ impl std::error::Error for IngestSafetyError {}
 
 pub fn validate_capture(source: &str, content: &str) -> Result<(), IngestSafetyError> {
     validate_source(source)?;
-    validate_content(content)?;
-    Ok(())
+    validate_capture_size(content.len())?;
+    validate_content(content)
 }
 
 fn validate_source(source: &str) -> Result<(), IngestSafetyError> {
@@ -74,8 +74,21 @@ pub fn validate_capture_size(bytes: usize) -> Result<(), IngestSafetyError> {
     Ok(())
 }
 
-fn validate_content(content: &str) -> Result<(), IngestSafetyError> {
-    validate_capture_size(content.len())?;
+/// Checks the original and the single-line reading without changing the displayed text.
+pub(crate) fn check_with_folded_whitespace<E>(
+    field: &str,
+    check: impl Fn(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    check(field)?;
+    let folded = field.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded != field {
+        check(&folded)?;
+    }
+    Ok(())
+}
+
+/// Checks for sensitive content independently of the capture transport's byte budget.
+pub(crate) fn validate_content(content: &str) -> Result<(), IngestSafetyError> {
     let lower = content.to_ascii_lowercase();
 
     if lower.contains("-----begin openssh private key-----")

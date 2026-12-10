@@ -1,5 +1,6 @@
 use crate::context_snapshot::ContextSnapshot;
 use crate::identity::IdentityStore;
+use crate::ingest_safety::{check_with_folded_whitespace, validate_content, IngestSafetyError};
 use crate::project_profile::ProjectProfile;
 use crate::slice::security_block;
 use crate::workspace::IdentityPaths;
@@ -28,6 +29,7 @@ pub struct IdentityContext {
 #[derive(Debug)]
 pub enum ContextBuildError {
     Blocked(crate::slice::SecurityBlock),
+    UnsafeContent(IngestSafetyError),
     ClockBeforeUnixEpoch,
     Identity(crate::identity::IdentityError),
 }
@@ -40,6 +42,7 @@ impl std::fmt::Display for ContextBuildError {
                 "blocked by security policy: {} matched '{}'",
                 block.category, block.matched_term
             ),
+            Self::UnsafeContent(err) => err.fmt(f),
             Self::ClockBeforeUnixEpoch => write!(f, "system clock is before the Unix epoch"),
             Self::Identity(err) => write!(f, "identity store error: {err}"),
         }
@@ -186,26 +189,24 @@ pub fn build_identity_context(
     profile: Option<&ProjectProfile>,
     limit: u32,
 ) -> Result<IdentityContext, ContextBuildError> {
-    // 1. Check active window metadata for security blocks
-    if let Some(block) = security_block(&snapshot.window_title) {
-        return Err(ContextBuildError::Blocked(block));
-    }
-    if let Some(block) = security_block(&snapshot.process_name) {
-        return Err(ContextBuildError::Blocked(block));
-    }
-    if let Some(focused) = &snapshot.focused_text {
-        if let Some(block) = security_block(focused) {
-            return Err(ContextBuildError::Blocked(block));
-        }
+    for field in [snapshot.window_title.as_str(), &snapshot.process_name]
+        .into_iter()
+        .chain(snapshot.focused_text.as_deref())
+    {
+        validate_context_field(field)?;
     }
     let now = current_epoch_ms()?;
 
-    // 2. Fetch facts from vector memory store
     let mut query_terms = Vec::new();
     let mut guardrails = Vec::new();
     let mut profile_name = None;
 
     if let Some(p) = profile {
+        // Instructions may name sensitive topics, but must still pass the content check.
+        for field in std::iter::once(&p.name).chain(&p.guardrails) {
+            check_with_folded_whitespace(field, validate_content)
+                .map_err(ContextBuildError::UnsafeContent)?;
+        }
         profile_name = Some(p.name.clone());
         guardrails.extend(p.guardrails.iter().cloned());
         for term in &p.memory_query_terms {
@@ -225,7 +226,7 @@ pub fn build_identity_context(
         let mut sequence = 0usize;
 
         for term in &query_terms {
-            if let Ok(results) = store.search(term, limit) {
+            if let Ok(results) = store.search_hotkey_context(term, limit) {
                 for result in results {
                     if seen_uids.insert(result.node.node_uid.clone()) {
                         candidates.push(ContextFactCandidate {
@@ -260,7 +261,6 @@ pub fn build_identity_context(
         facts = rank_memory_facts(candidates, limit);
     }
 
-    // 3. Generate session token and expiry
     let seed_input = format!(
         "{}:{}:{}:{}",
         snapshot.process_name,
@@ -522,12 +522,19 @@ fn push_query_term(terms: &mut Vec<String>, term: &str) {
     terms.push(trimmed.to_string());
 }
 
-fn prepare_fact(candidate: ContextFactCandidate) -> Option<PreparedFact> {
-    if security_block(&candidate.node.summary).is_some() {
-        return None;
-    }
+fn validate_context_field(field: &str) -> Result<(), ContextBuildError> {
+    check_with_folded_whitespace(field, |text| {
+        if let Some(block) = security_block(text) {
+            return Err(ContextBuildError::Blocked(block));
+        }
+        validate_content(text).map_err(ContextBuildError::UnsafeContent)
+    })
+}
 
-    let sanitized = candidate.node.summary.replace('\n', " ").trim().to_string();
+fn prepare_fact(candidate: ContextFactCandidate) -> Option<PreparedFact> {
+    let summary = &candidate.node.summary;
+    validate_context_field(summary).ok()?;
+    let sanitized = summary.replace('\n', " ").trim().to_string();
     let text = if sanitized.chars().count() > CONTEXT_FACT_MAX_CHARS {
         let mut truncated: String = sanitized.chars().take(CONTEXT_FACT_MAX_CHARS).collect();
         truncated.push_str("...");
@@ -800,6 +807,93 @@ mod tests {
         assert!(err.to_string().contains("private_keys"));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clipboard_safety_rejects_unsafe_window_and_profile_fields_without_echoing_them() {
+        let paths = IdentityPaths::from_root(
+            std::env::temp_dir().join(format!("identity-context-fields-{}", std::process::id())),
+        );
+        paths.ensure().unwrap();
+        let profiles = crate::project_profile::load_profiles(&paths).unwrap();
+        let snapshot = ContextSnapshot {
+            process_name: "editor".into(),
+            window_title: "TfL notes".into(),
+            focused_text: None,
+        };
+        let profile = crate::project_profile::find_matching_profile(&profiles, &snapshot).unwrap();
+        for (value, marker) in [
+            ("private fixture notes api_key=example-only", "api_key="),
+            (
+                "Authorization:\r\nBearer example-only",
+                "authorization: bearer ",
+            ),
+        ] {
+            let check = |snap: &ContextSnapshot, selected: &ProjectProfile| {
+                let error = build_identity_context(&paths, snap, Some(selected), 3).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("blocked capture content: credential marker `{marker}`")
+                );
+            };
+            for (process_name, window_title, focused_text) in [
+                (value, "TfL notes", None),
+                ("editor", value, None),
+                ("editor", "TfL notes", Some(value.into())),
+            ] {
+                let snap = ContextSnapshot {
+                    process_name: process_name.into(),
+                    window_title: window_title.into(),
+                    focused_text,
+                };
+                check(&snap, &profile);
+            }
+            let mut unsafe_name = profile.clone();
+            unsafe_name.name = value.into();
+            check(&snapshot, &unsafe_name);
+            let mut unsafe_guardrail = profile.clone();
+            unsafe_guardrail.guardrails.push(value.into());
+            check(&snapshot, &unsafe_guardrail);
+        }
+        fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_safety_preserves_seeded_profile_advice() {
+        let paths = IdentityPaths::from_root(
+            std::env::temp_dir().join(format!("identity-context-seed-{}", std::process::id())),
+        );
+        paths.ensure().unwrap();
+        let profiles = crate::project_profile::load_profiles(&paths).unwrap();
+        let snapshot = ContextSnapshot {
+            window_title: "TfL notes".into(),
+            ..Default::default()
+        };
+        let profile = crate::project_profile::find_matching_profile(&profiles, &snapshot).unwrap();
+        let block = build_identity_context(&paths, &snapshot, Some(&profile), 3)
+            .unwrap()
+            .to_context_block();
+        assert!(block.contains("Active Profile: tfl-central"));
+        assert!(block.contains("credentials, private API keys, or security tokens"));
+        for rule in &profile.guardrails {
+            assert!(block.contains(rule));
+        }
+        fs::remove_dir_all(paths.root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_safety_drops_unsafe_facts_before_truncation_and_after_formatting() {
+        let unsafe_tail = format!(
+            "{} api_key=example-only",
+            "a".repeat(CONTEXT_FACT_MAX_CHARS)
+        );
+        let safe_note = "Keep the literal \"a  b\" and delimiter \"x\ty\".";
+        let candidates = vec![
+            test_context_candidate(1, &unsafe_tail, "orchard", 100),
+            test_context_candidate(2, "Authorization:\nBearer example-only", "orchard", 90),
+            test_context_candidate(3, safe_note, "orchard", 80),
+        ];
+        assert_eq!(rank_memory_facts(candidates, 3), [safe_note]);
     }
 
     #[test]

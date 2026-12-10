@@ -9,6 +9,7 @@ use crate::embedding::{
     from_le_bytes, to_le_bytes, EmbeddingArtifactHealth, EmbeddingEngine, EmbeddingRuntimeInfo,
     EMBEDDING_DIM, EMBEDDING_MODEL_ID, EMBEDDING_RUNTIME_HASH, EMBEDDING_RUNTIME_ONNX,
 };
+use crate::ingest_safety::{check_with_folded_whitespace, validate_content};
 use crate::transit::CleanedEvent;
 use crate::vector_store::{VectorStore, VectorStoreError};
 use crate::workspace::IdentityPaths;
@@ -16,11 +17,13 @@ use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, types::Value, Connection,
     OptionalExtension, Transaction, TransactionBehavior,
 };
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AGENT_DELTA_RECONCILE_SCAN_LIMIT: u32 = 200;
+const SEARCH_CANDIDATE_LIMIT: u32 = 500;
 const AGENT_DELTA_RECONCILE_LINK_LIMIT: usize = 4;
 const AGENT_DELTA_LIST_MAX_LIMIT: u32 = 100;
 const AGENT_DELTA_EXPORT_MAX_SUMMARY_CHARS: usize = 240;
@@ -68,6 +71,58 @@ pub struct MemoryNode {
 pub struct MemorySearchResult {
     pub node: MemoryNode,
     pub score: u32,
+}
+
+enum SearchView {
+    History,
+    HotkeyContext,
+}
+
+struct CurrentOutcome {
+    node: MemoryNode,
+    entities: Vec<String>,
+    attributes: Vec<(String, String)>,
+    score: Option<u32>,
+    has_history: bool,
+}
+
+impl CurrentOutcome {
+    // Revisions arrive newest first. An omitted key leaves its previous value in effect.
+    fn inherit(&mut self, attributes: Vec<(String, String)>) {
+        self.has_history = true;
+        for (key, value) in attributes {
+            if !self.attributes.iter().any(|(seen, _)| seen == &key) {
+                self.attributes.push((key, value));
+            }
+        }
+    }
+
+    fn into_search_result(mut self) -> Option<MemorySearchResult> {
+        let score = self.score?;
+        let mut fields = Vec::new();
+        for (key, value) in self.attributes {
+            // Keep the capture check on the original field spelling as well as the
+            // clipboard builder's check on the rendered fact (e.g. Authorization: Bearer).
+            check_with_folded_whitespace(&format!("{key}: {value}"), validate_content).ok()?;
+            fields.push(format!("{key}={value}"));
+        }
+        let state = agent_delta_outcome_state_value(&self.node.raw_text);
+        self.node.summary = format!(
+            "{} ({state}): {}",
+            self.entities.join(", "),
+            fields.join(", ")
+        );
+        if !self.has_history {
+            if let Some(note) = labelled_value(&self.node.raw_text, "Summary:") {
+                self.node.summary.push_str(". ");
+                self.node.summary.push_str(&note);
+            }
+        }
+        Some(MemorySearchResult {
+            node: self.node,
+            score,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -604,34 +659,92 @@ impl IdentityStore {
         query: &str,
         limit: u32,
     ) -> Result<Vec<MemorySearchResult>, IdentityError> {
+        self.search_view(query, limit, SearchView::History)
+    }
+
+    pub(crate) fn search_hotkey_context(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MemorySearchResult>, IdentityError> {
+        self.search_view(query, limit, SearchView::HotkeyContext)
+    }
+
+    fn search_view(
+        &self,
+        query: &str,
+        limit: u32,
+        view: SearchView,
+    ) -> Result<Vec<MemorySearchResult>, IdentityError> {
         let tokens = query_tokens(query);
 
-        if tokens.is_empty() {
+        if tokens.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
         let query_embedding = self.embedding.try_embed(query)?;
-        let candidates =
-            self.backend
-                .list_recent_with_embeddings(500, &self.embedding, &self.vector_store)?;
-        let mut results = candidates
-            .into_iter()
-            .filter_map(|candidate| {
-                let token_score = score_node(&candidate.node, &tokens);
-                let vector_score = self
-                    .embedding
-                    .similarity(&query_embedding, &candidate.embedding);
+        let candidates = self.backend.list_recent_with_embeddings(
+            SEARCH_CANDIDATE_LIMIT,
+            &self.embedding,
+            &self.vector_store,
+        )?;
+        let oldest = candidates
+            .last()
+            .filter(|_| candidates.len() == SEARCH_CANDIDATE_LIMIT as usize)
+            .map(|candidate| (candidate.node.created_at_ms, candidate.node.id));
+        let mut results = Vec::new();
+        let mut outcomes = BTreeMap::new();
+        for candidate in candidates {
+            let node = candidate.node;
+            let token_score = score_node(&node, &tokens);
+            let vector_score = self
+                .embedding
+                .similarity(&query_embedding, &candidate.embedding);
+            let score = (token_score != 0 || vector_score >= 0.15)
+                .then(|| scaled_score(token_score, vector_score));
 
-                if token_score == 0 && vector_score < 0.15 {
-                    None
-                } else {
-                    Some(MemorySearchResult {
-                        node: candidate.node,
-                        score: scaled_score(token_score, vector_score),
-                    })
+            if matches!(view, SearchView::HotkeyContext)
+                && node.domain_context == "agent.outcome"
+                && node.entity_type == "AGENT_DELTA"
+            {
+                let entities = agent_delta_context_entities(&node.raw_text);
+                let attributes = collect_agent_delta_attributes(&node.raw_text, str::to_owned);
+                if !entities.is_empty() && !attributes.is_empty() {
+                    // Attributes belong to the whole declared entity set, independent of its order.
+                    match outcomes.entry(agent_delta_entity_scope(&entities)) {
+                        Entry::Vacant(entry) => {
+                            let entities = entities.into_iter().map(str::to_owned).collect();
+                            entry.insert(CurrentOutcome {
+                                node,
+                                entities,
+                                attributes,
+                                score,
+                                has_history: false,
+                            });
+                        }
+                        Entry::Occupied(mut entry) => {
+                            let current = entry.get_mut();
+                            current.score = current.score.max(score);
+                            current.inherit(attributes);
+                        }
+                    }
+                    continue;
                 }
-            })
-            .collect::<Vec<_>>();
+            }
+            if let Some(score) = score {
+                results.push(MemorySearchResult { node, score });
+            }
+        }
+        outcomes.retain(|_, outcome| outcome.score.is_some());
+        if let Some(oldest) = oldest.filter(|_| !outcomes.is_empty()) {
+            self.backend
+                .inherit_older_outcome_attributes(oldest, &mut outcomes)?;
+        }
+        results.extend(
+            outcomes
+                .into_values()
+                .filter_map(CurrentOutcome::into_search_result),
+        );
 
         results.sort_by(|left, right| {
             right
@@ -1057,6 +1170,32 @@ impl SqliteMemoryBackend {
             .into_iter()
             .map(decrypt_memory_node)
             .collect()
+    }
+
+    fn inherit_older_outcome_attributes(
+        &self,
+        oldest: (i64, i64),
+        outcomes: &mut BTreeMap<Vec<String>, CurrentOutcome>,
+    ) -> Result<(), IdentityError> {
+        // Earlier outcomes can fill a missing field for a search hit, but cannot become hits here.
+        let mut statement = self.conn.prepare(
+            "SELECT raw_text FROM memory_nodes
+             WHERE domain_context = 'agent.outcome' AND entity_type = 'AGENT_DELTA'
+               AND (created_at_ms, id) < (?1, ?2)
+             ORDER BY created_at_ms DESC, id DESC",
+        )?;
+        let mut rows = statement.query(params![oldest.0, oldest.1])?;
+        while let Some(row) = rows.next()? {
+            let raw = unprotect_text(&row.get::<_, String>(0)?)?;
+            let scope = agent_delta_entity_scope(&agent_delta_context_entities(&raw));
+            if let Some(outcome) = outcomes.get_mut(&scope) {
+                let attributes = collect_agent_delta_attributes(&raw, str::to_owned);
+                if !attributes.is_empty() {
+                    outcome.inherit(attributes);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn agent_delta_by_node_uid(&self, node_uid: &str) -> Result<Option<MemoryNode>, IdentityError> {
@@ -1823,6 +1962,10 @@ impl SqliteMemoryBackend {
              CREATE INDEX IF NOT EXISTS idx_memory_nodes_created_at
                 ON memory_nodes(created_at_ms);
 
+             CREATE INDEX IF NOT EXISTS idx_agent_outcome_history
+                ON memory_nodes(created_at_ms, id)
+                WHERE domain_context = 'agent.outcome' AND entity_type = 'AGENT_DELTA';
+
              CREATE TABLE IF NOT EXISTS graph_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source_node_id INTEGER NOT NULL,
@@ -2443,6 +2586,35 @@ fn agent_delta_has_entity(content: &str, expected: &str) -> bool {
         .any(|entity| normalize_entity_filter(entity) == expected)
 }
 
+fn agent_delta_context_entities(content: &str) -> Vec<&str> {
+    // The export labels can be shortened or omit symbols. Scope identity needs the stored labels.
+    let mut entities = Vec::new();
+    for entity in content
+        .lines()
+        .filter_map(|line| line.strip_prefix("Entity:"))
+        .map(str::trim)
+    {
+        if entity.is_empty()
+            || entity.chars().any(char::is_control)
+            || entities.len() == AGENT_DELTA_EXPORT_MAX_ENTITIES
+        {
+            return Vec::new();
+        }
+        entities.push(entity);
+    }
+    entities
+}
+
+fn agent_delta_entity_scope(entities: &[&str]) -> Vec<String> {
+    let mut scope: Vec<_> = entities
+        .iter()
+        .map(|entity| entity.to_ascii_lowercase())
+        .collect();
+    scope.sort_unstable();
+    scope.dedup();
+    scope
+}
+
 fn normalize_entity_filter(value: &str) -> String {
     value
         .split_whitespace()
@@ -2691,13 +2863,16 @@ fn is_agent_delta_relationship_filter(value: &str) -> bool {
     saw_alphanumeric
 }
 
-fn bounded_agent_delta_export_value(value: &str, max_chars: usize) -> Option<String> {
+fn agent_delta_field_value(value: &str) -> Option<&str> {
     let value = value.trim();
     if value.is_empty() || has_agent_delta_export_control_character(value) {
         return None;
     }
+    Some(value)
+}
 
-    Some(truncate_agent_delta_export_chars(value, max_chars))
+fn bounded_agent_delta_export_value(value: &str, max_chars: usize) -> Option<String> {
+    agent_delta_field_value(value).map(|value| truncate_agent_delta_export_chars(value, max_chars))
 }
 
 fn truncate_agent_delta_export_chars(value: &str, max_chars: usize) -> String {
@@ -2723,6 +2898,15 @@ fn is_agent_delta_export_attribute_key(key: &str) -> bool {
 }
 
 fn agent_delta_attribute_pairs(content: &str) -> Vec<(String, String)> {
+    collect_agent_delta_attributes(content, |value| {
+        truncate_agent_delta_export_chars(value, AGENT_DELTA_EXPORT_MAX_ATTRIBUTE_VALUE_CHARS)
+    })
+}
+
+fn collect_agent_delta_attributes(
+    content: &str,
+    format_value: impl Fn(&str) -> String,
+) -> Vec<(String, String)> {
     let mut attributes = Vec::new();
     for (key, value) in content
         .lines()
@@ -2733,9 +2917,7 @@ fn agent_delta_attribute_pairs(content: &str) -> Vec<(String, String)> {
         if !is_agent_delta_export_attribute_key(key) {
             continue;
         }
-        let Some(value) =
-            bounded_agent_delta_export_value(value, AGENT_DELTA_EXPORT_MAX_ATTRIBUTE_VALUE_CHARS)
-        else {
+        let Some(value) = agent_delta_field_value(value) else {
             continue;
         };
         if attributes
@@ -2744,7 +2926,7 @@ fn agent_delta_attribute_pairs(content: &str) -> Vec<(String, String)> {
         {
             continue;
         }
-        attributes.push((key.to_string(), value));
+        attributes.push((key.to_string(), format_value(value)));
         if attributes.len() >= AGENT_DELTA_EXPORT_MAX_ATTRIBUTES {
             break;
         }
@@ -5068,6 +5250,68 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_inherits_reviewed_attributes_older_than_the_search_window() {
+        let root = std::env::temp_dir().join(format!(
+            "identity-hotkey-old-attribute-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = IdentityPaths::from_root(root.clone());
+        paths.ensure().unwrap();
+        let store = IdentityStore::open(&paths).unwrap();
+        let mut outcome = extract_agent_delta(
+            "Updated Orchard Project.\nreview_day: Monday\ncadence: weekly",
+            Some("schedule"),
+        )
+        .unwrap();
+        outcome.entities = vec!["Orchard Project".into(), "🍏".into()];
+        let mut other =
+            extract_agent_delta("Updated Orchard Project.\nowner: Annex", None).unwrap();
+        other.entities = vec!["Orchard Project".into(), "🍐".into()];
+        store
+            .insert_memory_from_cleaned(&other.to_cleaned_event().unwrap())
+            .unwrap();
+        let monday_id = store
+            .insert_memory_from_cleaned(&outcome.to_cleaned_event().unwrap())
+            .unwrap();
+
+        // These ordinary notes push Monday out of both the vector search and edge-linking windows.
+        let inserted = store.backend.conn.execute(
+            "WITH RECURSIVE notes(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM notes WHERE n < 500)
+             INSERT INTO memory_nodes (node_uid, cleaned_event_id, source, domain_context, entity_type,
+                 summary, raw_text, content_hash, vector_embedding, created_at_ms, created_at_utc,
+                 last_accessed_ms, last_accessed_utc)
+             SELECT printf('00000000-0000-4000-8000-%012d', n), n, 'manual', 'local.capture', 'DOCUMENT',
+                 'Unrelated note', 'Unrelated note', printf('note-%d', n), zeroblob(?1),
+                 created_at_ms, created_at_utc, last_accessed_ms, last_accessed_utc
+             FROM notes CROSS JOIN memory_nodes WHERE id = ?2",
+            params![(EMBEDDING_DIM * 4) as i64, monday_id],
+        ).unwrap();
+        assert_eq!(inserted, 500);
+        outcome.attributes.retain(|attr| attr.key == "review_day");
+        outcome.attributes[0].value = "Tuesday".into();
+        let tuesday_id = store
+            .insert_memory_from_cleaned(&outcome.to_cleaned_event().unwrap())
+            .unwrap();
+
+        let hits = store.search_hotkey_context("Orchard Project", 1).unwrap();
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node.id, tuesday_id);
+        let fact = &hits[0].node.summary;
+        assert!(
+            fact.contains("Tuesday")
+                && fact.contains("weekly")
+                && !fact.contains("Monday")
+                && !fact.contains("Annex"),
+            "{fact}"
+        );
+    }
+
+    #[test]
     fn newer_agent_delta_supersedes_prior_delta_for_same_entity() {
         let root = std::env::temp_dir().join(format!(
             "identity-agent-delta-supersedes-test-{}",
@@ -5457,6 +5701,58 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].node.summary.contains("private memory"));
         assert!(results[0].score > 0);
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hotkey_merges_only_the_same_set_of_reviewed_entities() {
+        let root =
+            std::env::temp_dir().join(format!("identity-outcome-scope-{}", std::process::id()));
+        let paths = IdentityPaths::from_root(root.clone());
+        paths.ensure().unwrap();
+        let store = IdentityStore::open(&paths).unwrap();
+        let record = |entities: &[&str], fields: &str| {
+            let mut delta =
+                extract_agent_delta(&format!("Updated the schedule.\n{fields}"), None).unwrap();
+            delta.entities = entities.iter().map(|entity| entity.to_string()).collect();
+            store
+                .insert_memory_from_cleaned(&delta.to_cleaned_event().unwrap())
+                .unwrap();
+        };
+
+        // Both labels are valid reviewed inputs and have the same 80-character export prefix.
+        let team_a = format!("{}A", "p".repeat(80));
+        let team_b = format!("{}B", "p".repeat(80));
+        record(&["Orchard", &team_a], "review_day: Monday\ncadence: weekly");
+        record(
+            &["Orchard", &team_b],
+            "review_day: Friday\ncadence: monthly",
+        );
+        record(
+            &[&team_a.to_ascii_uppercase(), "ORCHARD"],
+            "review_day: Tuesday",
+        );
+
+        let results = store.search_hotkey_context("Orchard", 2).unwrap();
+        assert_eq!(results.len(), 2);
+        for (day, cadence, other_cadence) in [
+            ("Tuesday", "weekly", "monthly"),
+            ("Friday", "monthly", "weekly"),
+        ] {
+            let fact = &results
+                .iter()
+                .find(|hit| hit.node.summary.contains(day))
+                .unwrap()
+                .node
+                .summary;
+            assert!(fact.contains(cadence), "{fact}");
+            assert!(
+                !fact.contains(other_cadence) && !fact.contains("Monday"),
+                "{fact}"
+            );
+        }
 
         drop(store);
         fs::remove_dir_all(root).unwrap();

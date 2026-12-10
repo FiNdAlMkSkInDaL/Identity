@@ -48,7 +48,7 @@ function Invoke-Identity([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "identityd $($Arguments[0]) exited with code $LASTEXITCODE." }
 }
 
-function Read-HotkeyBlock([IntPtr]$Window, [string]$Title, [string]$Application, [ref]$Checkpoint) {
+function Read-HotkeyBlock([IntPtr]$Window, [string]$Title, [string]$Application, [ref]$Checkpoint, [string]$DeniedValue) {
     # Service the fixture's native WM_GETTEXT requests, and allow the listener's 300ms debounce.
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -57,6 +57,10 @@ function Read-HotkeyBlock([IntPtr]$Window, [string]$Title, [string]$Application,
     } while ($timer.ElapsedMilliseconds -lt 350)
     $copyLog = 'hotkey triggered: compiled context copied to clipboard'
     $copiesBefore = @(Select-String -LiteralPath $log -SimpleMatch $copyLog).Count
+    if ($DeniedValue) {
+        $denialLog = 'hotkey trigger failed to build context: blocked capture content: credential marker `api_key=`'
+        $denialsBefore = @(Select-String -LiteralPath $errors -SimpleMatch $denialLog).Count
+    }
     [IdentityHotkeyWindows]::ActivateWindow($Window)
     if ($Window -eq $form.Handle -and -not $editor.Focus()) { throw 'Could not focus the fixture text box.' }
     if ([IdentityHotkeyWindows]::GetForegroundWindow() -ne $Window -or ($Window -eq $form.Handle -and -not $editor.Focused)) {
@@ -69,6 +73,11 @@ function Read-HotkeyBlock([IntPtr]$Window, [string]$Title, [string]$Application,
     do {
         [Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 10
+        if ($DeniedValue -and @(Select-String -LiteralPath $errors -SimpleMatch $denialLog).Count -gt $denialsBefore) {
+            if ([IdentityHotkeyWindows]::GetClipboardSequenceNumber() -ne $before) { throw 'Clipboard changed during the refused capture.' }
+            if (Select-String -LiteralPath $errors,$log -SimpleMatch $DeniedValue) { throw 'The daemon logged the refused fixture value.' }
+            return
+        }
         if (@(Select-String -LiteralPath $log -SimpleMatch $copyLog).Count -le $copiesBefore) { continue }
         $observed = [IdentityHotkeyWindows]::GetClipboardSequenceNumber()
         if ($observed -eq $before) { continue }
@@ -79,6 +88,7 @@ function Read-HotkeyBlock([IntPtr]$Window, [string]$Title, [string]$Application,
         if ($lines[0].StartsWith('[IDENTITY-CONTEXT-BLOCK:') -or $lines[-1].StartsWith('[IDENTITY-CONTEXT-BLOCK-END:')) {
             $Checkpoint.Value = $observed
         }
+        if ($DeniedValue) { throw 'The hotkey copied a block for focused text containing a credential marker.' }
         if ($lines[0] -cnotmatch '^\[IDENTITY-CONTEXT-BLOCK: (slice_[0-9a-f]+)\]$') { throw 'Clipboard changed without receiving a context block.' }
         $end = "[IDENTITY-CONTEXT-BLOCK-END: $($Matches[1])]"
         if ($lines[-1] -cne $end -or $lines -cnotcontains "- Active Window: $Title" -or
@@ -87,6 +97,7 @@ function Read-HotkeyBlock([IntPtr]$Window, [string]$Title, [string]$Application,
         }
         return $lines
     } while ($timer.Elapsed.TotalSeconds -lt 5)
+    if ($DeniedValue) { throw 'The daemon did not acknowledge the refused capture.' }
     throw "The hotkey did not copy a context block for $Title."
 }
 
@@ -243,6 +254,13 @@ try {
         }
         Write-Output "$($case.title) matched $($case.name) and copied its guardrail and memory."
     }
+    $ordinaryText = $editor.Text
+    $deniedValue = 'identity-synthetic-field-value'
+    $editor.Text = "api_key=$deniedValue"
+    Read-HotkeyBlock $form.Handle $form.Text $fixtureProcess ([ref]$checkpoint) -DeniedValue $deniedValue
+    $editor.Text = $ordinaryText
+    Write-Output 'The hotkey refused a credential marker in an ordinary text box and preserved the clipboard.'
+
     $form.Text = $missTitle
     $lines = Read-HotkeyBlock $form.Handle $missTitle $fixtureProcess ([ref]$checkpoint)
     if ($lines -match '^- (Active Profile|Guardrails):' -or

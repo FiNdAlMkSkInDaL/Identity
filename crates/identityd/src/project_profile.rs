@@ -20,10 +20,17 @@ pub fn load_profiles(paths: &IdentityPaths) -> Result<Vec<ProjectProfile>, io::E
     }
 
     let content = fs::read_to_string(&paths.projects_json)?;
-    let profiles: Vec<ProjectProfile> = serde_json::from_str(&content)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-    Ok(profiles)
+    serde_json::from_str(&content).map_err(|err| {
+        // Serde's data errors can include the rejected profile or guardrail text.
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid projects.json at line {}, column {}",
+                err.line(),
+                err.column()
+            ),
+        )
+    })
 }
 
 /// Perform case-insensitive substring matching of window title and process name

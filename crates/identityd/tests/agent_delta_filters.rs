@@ -1,4 +1,7 @@
-use identityd::{delta::extract_agent_delta, identity::IdentityStore, workspace::IdentityPaths};
+use identityd::{
+    context_builder::build_identity_context, context_snapshot::ContextSnapshot,
+    delta::extract_agent_delta, identity::IdentityStore, workspace::IdentityPaths,
+};
 use serde_json::{json, Value};
 use std::{
     env, fs, io,
@@ -24,6 +27,21 @@ impl TestWorkspace {
                 Err(error) => panic!("could not create {}: {error}", path.display()),
             }
         }
+    }
+
+    fn run_json(&self, args: &[&str]) -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_identityd"))
+            .arg("--root")
+            .arg(&self.path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 }
 
@@ -91,20 +109,6 @@ fn unsupported_inspection_filters_fail_before_workspace_setup() {
 #[test]
 fn reviewed_non_latin_entity_survives_commit_display_and_filtering() {
     let workspace = TestWorkspace::new();
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_identityd"))
-            .arg("--root")
-            .arg(&workspace.path)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
     let commit = |entity: &str| {
         let candidate = json!({
             "schema_version": 1,
@@ -116,7 +120,7 @@ fn reviewed_non_latin_entity_survives_commit_display_and_filtering() {
             "requires_review": false,
             "review_required_categories": [],
         });
-        run(&[
+        workspace.run_json(&[
             "agent-delta-commit",
             "--candidate-json",
             &candidate.to_string(),
@@ -127,14 +131,14 @@ fn reviewed_non_latin_entity_survives_commit_display_and_filtering() {
     commit("東京都");
 
     let id = receipt["node_id"].as_str().unwrap();
-    let shown = run(&["agent-delta-show", "--node-id", id]);
+    let shown = workspace.run_json(&["agent-delta-show", "--node-id", id]);
     assert_eq!(shown[0]["entities"], json!(["東京"]));
     assert_eq!(
         shown[0]["structured_attributes"]["entities"],
         json!(["東京"])
     );
     let filtered = |command| {
-        run(&[
+        workspace.run_json(&[
             command, "--entity", "東京", "--source", "test", "--state", "observed", "--limit", "10",
         ])
     };
@@ -143,7 +147,117 @@ fn reviewed_non_latin_entity_survives_commit_display_and_filtering() {
     let stats = filtered("agent-delta-stats");
     assert_eq!(stats["counted_deltas"], listed.as_array().unwrap().len());
     assert_eq!(filtered("agent-delta-summary"), stats);
-    assert_eq!(run(&["agent-delta-list", "--entity", "大阪"]), json!([]));
+    assert_eq!(
+        workspace.run_json(&["agent-delta-list", "--entity", "大阪"]),
+        json!([])
+    );
+}
+
+#[test]
+fn orchard_hotkey_recalls_the_corrected_day_and_original_cadence() {
+    let workspace = TestWorkspace::new();
+    let paths = IdentityPaths::from_root(workspace.path.clone());
+    let snapshot = ContextSnapshot {
+        process_name: "editor".into(),
+        window_title: "Orchard Project review schedule".into(),
+        focused_text: None,
+    };
+    let context_block = |limit| {
+        build_identity_context(&paths, &snapshot, None, limit)
+            .unwrap()
+            .to_context_block()
+    };
+    let commit = |summary: &str, attributes: Value| {
+        let candidate = json!({
+            "schema_version": 1,
+            "source": "agent-delta:test",
+            "outcome_state": "UPDATED",
+            "summary": summary,
+            "entities": ["Orchard Project"],
+            "attributes": attributes,
+            "requires_review": false,
+            "review_required_categories": [],
+        });
+        let receipt = workspace.run_json(&[
+            "agent-delta-commit",
+            "--candidate-json",
+            &candidate.to_string(),
+            "--json",
+        ]);
+        receipt["node_id"].as_str().unwrap().to_owned()
+    };
+
+    let monday_id = commit(
+        "Set the Orchard Project review schedule to Monday.",
+        json!([
+            {"key": "review_day", "value": "Monday"},
+            {"key": "cadence", "value": "weekly"}
+        ]),
+    );
+    let initial = context_block(3);
+    assert!(initial.contains("review_day=Monday"), "{initial}");
+    assert!(initial.contains("cadence=weekly"), "{initial}");
+
+    commit(
+        "Changed the review day for Orchard Project.",
+        json!([{"key": "review_day", "value": "Tuesday"}]),
+    );
+    // The hotkey uses three facts. A one-fact budget still needs the complete schedule.
+    for limit in [3, 1] {
+        let corrected = context_block(limit);
+        assert!(corrected.contains("review_day=Tuesday"), "{corrected}");
+        assert!(corrected.contains("cadence=weekly"), "{corrected}");
+        assert!(!corrected.contains("Monday"), "{corrected}");
+    }
+    let original = workspace.run_json(&["agent-delta-show", "--node-id", &monday_id]);
+    assert_eq!(original[0]["node_id"], monday_id);
+    assert_eq!(
+        original[0]["delta_attributes"],
+        json!({"review_day": "Monday", "cadence": "weekly"})
+    );
+}
+
+#[test]
+fn hotkey_checks_complete_reviewed_attributes_with_folded_whitespace() {
+    let snapshot = ContextSnapshot {
+        window_title: "Orchard settings".into(),
+        ..Default::default()
+    };
+    // The second field crosses the historical export's 240-character display limit.
+    let long_value = format!("{}Authorization:\u{a0}Bearer x", "a".repeat(220));
+    for (key, value) in [
+        ("authorization", "Bearer\u{a0}example-only"),
+        ("note", long_value.as_str()),
+    ] {
+        let workspace = TestWorkspace::new();
+        let candidate = json!({
+            "schema_version": 1,
+            "source": "agent-delta:test",
+            "outcome_state": "OBSERVED",
+            "summary": "Reviewed Orchard settings.",
+            "entities": ["Orchard"],
+            "attributes": [{"key": key, "value": value}],
+            "requires_review": false,
+            "review_required_categories": [],
+        });
+        workspace.run_json(&[
+            "agent-delta-commit",
+            "--candidate-json",
+            &candidate.to_string(),
+            "--json",
+        ]);
+        let context = build_identity_context(
+            &IdentityPaths::from_root(workspace.path.clone()),
+            &snapshot,
+            None,
+            3,
+        )
+        .unwrap();
+        assert!(
+            context.facts.is_empty(),
+            "the {key} fact reached the clipboard builder"
+        );
+    }
 }
 
 #[test]

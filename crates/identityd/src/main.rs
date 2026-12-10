@@ -1112,17 +1112,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 .transpose()?
                 .unwrap_or(3);
 
+            let project = read_required_optional_flag_value(&raw_args, "context-now", "--project")?;
+            let profiles = load_profiles(&paths)?;
+            let named_profile = project
+                .map(|name| {
+                    find_profile_by_name(&profiles, &name)
+                        .ok_or("project profile not found. Use project-profile-list to see available profiles.")
+                })
+                .transpose()?;
             let snapshot =
                 capture_context_snapshot().unwrap_or_else(|_| ContextSnapshot::default());
-            let profiles = load_profiles(&paths)?;
-            let matched_profile = if let Some(project_name) = read_flag(&raw_args, "--project") {
-                Some(
-                    find_profile_by_name(&profiles, &project_name)
-                        .ok_or_else(|| format!("project profile not found: {project_name}"))?,
-                )
-            } else {
-                find_matching_profile(&profiles, &snapshot)
-            };
+            let matched_profile =
+                named_profile.or_else(|| find_matching_profile(&profiles, &snapshot));
             let context =
                 build_identity_context(&paths, &snapshot, matched_profile.as_ref(), limit)?;
 
