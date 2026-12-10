@@ -303,6 +303,53 @@ fn hotkey_ranks_shared_project_notes_by_their_strongest_match() {
 }
 
 #[test]
+fn hotkey_uses_the_focused_question_to_resume_work_in_the_same_window() {
+    let workspace = TestWorkspace::new();
+    let migration = "On the first open, Identity re-embeds each node from its stored text and records the pooling version.";
+    let reference = "The verifier compares all 384 persisted floats per note against independent inference on the same token IDs.";
+    for note in [
+        migration,
+        "Fix MiniLM attention-mask pooling and migrate existing ONNX workspaces",
+        "Make identityd lean by default and harden hotkey capture",
+        "The Windows launchers also capture foreground-window activity periodically.",
+        reference,
+    ] {
+        workspace.run_text(&["ingest", "--source", "manual", "--content", note]);
+    }
+    workspace.run_text(&["process-once"]);
+    workspace.run_text(&["promote-once"]);
+
+    let paths = IdentityPaths::from_root(workspace.path.clone());
+    let profile = ProjectProfile {
+        name: "Identity".into(),
+        window_filters: vec!["Identity".into()],
+        memory_query_terms: vec!["Identity".into()],
+        guardrails: vec![],
+    };
+    let mut snapshot = ContextSnapshot {
+        process_name: "code".into(),
+        window_title: "Identity — workspace notes".into(),
+        focused_text: None,
+    };
+    let recall = |snapshot: &ContextSnapshot| {
+        build_identity_context(&paths, snapshot, Some(&profile), 3).unwrap()
+    };
+    let title_facts = recall(&snapshot).facts;
+    assert!(title_facts.iter().any(|fact| fact == migration));
+    assert!(!title_facts.iter().any(|fact| fact == reference));
+
+    snapshot.focused_text =
+        Some("What does the verifier compare for each note, and against what reference?".into());
+    let facts = recall(&snapshot).facts;
+    assert_eq!(
+        facts.first().map(String::as_str),
+        Some(reference),
+        "{facts:?}"
+    );
+    assert_eq!(facts.iter().filter(|&fact| fact == reference).count(), 1);
+}
+
+#[test]
 fn unsafe_matches_do_not_use_the_current_context_limit() {
     let workspace = TestWorkspace::new();
     let safe = "Orchard meets weekly.";

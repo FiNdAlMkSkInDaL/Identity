@@ -183,7 +183,15 @@ pub fn build_identity_context(
             push_query_term(&mut query_terms, term);
         }
     }
-    push_query_term(&mut query_terms, &snapshot.window_title);
+    match snapshot.focused_text.as_deref().map(str::trim) {
+        Some(focus) if !focus.is_empty() => {
+            push_query_term(
+                &mut query_terms,
+                &format!("{} {focus}", snapshot.window_title),
+            );
+        }
+        _ => push_query_term(&mut query_terms, &snapshot.window_title),
+    }
 
     if query_terms.is_empty() && !snapshot.process_name.is_empty() {
         push_query_term(&mut query_terms, &snapshot.process_name);

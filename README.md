@@ -26,7 +26,9 @@ The Windows prototype now demonstrates the full local loop. It retrieves project
 
 We replayed Identity's own MiniLM pooling change across two agent sessions in a temporary workspace. The first recorded the old pooling rule and its 384-dimensional output, then updated only the pooling rule. A fresh session used `prompt-package` to answer how MiniLM pools tokens and what width it returns. It got the attention-mask mean and the original width from one fact, without opening the source. A Windows clipboard limit in the same workspace appeared only when queried separately. [Pooling change](https://github.com/FiNdAlMkSkInDaL/Identity/commit/674c7d75ec245283a5e631e8403dca1b1ce45f96)
 
-The open question for everyday use is whether the hotkey saves a lookup when you return to a project with an ordinary mix of notes. Remote attestation stays on the research list until a specific endpoint requires it.
+We tried the Windows hotkey with 22 notes from this repository’s commits and docs, using the default hash embeddings. In the same editor window, the first question asked how to build the older ONNX daemon. The next asked what the verifier compares. Searching by profile and window title returned the same three facts twice. Including the focused question put the relevant note first both times. A fresh agent could give the exact revision and build command, then explain the 384-float comparison, from the copied blocks alone. [ONNX verification guide](docs/local-vector-synthesis-architecture.md#real-model-onnx-check)
+
+Remote attestation stays on the research list until a specific endpoint requires it.
 
 ## Quick start
 
