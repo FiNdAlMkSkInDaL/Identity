@@ -1,4 +1,5 @@
-use crate::identity::{IdentityError, IdentityStore, MemorySearchResult};
+use crate::identity::{IdentityError, IdentityStore};
+use crate::ingest_safety::{check_with_folded_whitespace, validate_content, IngestSafetyError};
 use crate::workspace::IdentityPaths;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +19,7 @@ pub struct MeSlice {
 #[derive(Debug)]
 pub enum SliceError {
     Blocked(SecurityBlock),
+    UnsafeContent(IngestSafetyError),
     ClockBeforeUnixEpoch,
     Identity(IdentityError),
 }
@@ -36,6 +38,7 @@ impl fmt::Display for SliceError {
                 "blocked by security policy: {} matched '{}'",
                 block.category, block.matched_term
             ),
+            Self::UnsafeContent(err) => err.fmt(f),
             Self::ClockBeforeUnixEpoch => write!(f, "system clock is before the Unix epoch"),
             Self::Identity(error) => write!(f, "{error}"),
         }
@@ -50,17 +53,24 @@ impl From<IdentityError> for SliceError {
     }
 }
 
+pub(crate) fn validate_context_field(field: &str) -> Result<(), SliceError> {
+    check_with_folded_whitespace(field, |text| {
+        if let Some(block) = security_block(text) {
+            return Err(SliceError::Blocked(block));
+        }
+        validate_content(text).map_err(SliceError::UnsafeContent)
+    })
+}
+
 pub fn generate_meslice(
     paths: &IdentityPaths,
     intent: &str,
     limit: u32,
 ) -> Result<MeSlice, SliceError> {
-    if let Some(block) = security_block(intent) {
-        return Err(SliceError::Blocked(block));
-    }
+    validate_context_field(intent)?;
 
     let store = IdentityStore::open(paths)?;
-    let results = store.search(intent, limit)?;
+    let results = store.search_current_context(intent, limit)?;
     let now = now_ms()?;
     let token_seed = format!("{intent}:{now}:{}", results.len());
 
@@ -68,7 +78,7 @@ pub fn generate_meslice(
         session_token: format!("slice_{}", stable_hash_hex(token_seed.as_bytes())),
         expiry_epoch_ms: now + DEFAULT_EXPIRY_MS,
         context_group: infer_context_group(intent),
-        facts: results_to_facts(results),
+        facts: summaries_to_facts(results.iter().map(|hit| hit.node.summary.as_str())),
     })
 }
 
@@ -78,9 +88,7 @@ pub fn build_prompt_package(
     user_prompt: &str,
     limit: u32,
 ) -> Result<String, SliceError> {
-    if let Some(block) = security_block(user_prompt) {
-        return Err(SliceError::Blocked(block));
-    }
+    validate_context_field(user_prompt)?;
 
     let meslice = generate_meslice(paths, intent, limit)?;
     Ok(format_prompt_package(&meslice, user_prompt))
@@ -129,12 +137,12 @@ fn format_prompt_package(meslice: &MeSlice, user_prompt: &str) -> String {
     )
 }
 
-fn results_to_facts(results: Vec<MemorySearchResult>) -> Vec<String> {
+fn summaries_to_facts<'a>(summaries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut facts = Vec::new();
     let mut used_chars = 0;
 
-    for result in results {
-        let fact = truncate_chars(&sanitize_fact(&result.node.summary), MAX_FACT_CHARS);
+    for summary in summaries {
+        let fact = truncate_chars(&sanitize_fact(summary), MAX_FACT_CHARS);
 
         if used_chars + fact.len() > MAX_FACT_TOTAL_CHARS {
             break;
@@ -235,9 +243,11 @@ fn stable_hash_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_prompt_package, generate_meslice, results_to_facts, security_block};
+    use super::{
+        build_prompt_package, generate_meslice, security_block, summaries_to_facts,
+        validate_context_field,
+    };
     use crate::identity::IdentityStore;
-    use crate::identity::{MemoryNode, MemorySearchResult};
     use crate::transit::CleanedEvent;
     use crate::workspace::IdentityPaths;
     use std::fs;
@@ -330,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_prompt_package_when_user_task_contains_blacklisted_terms() {
+    fn rejects_unsafe_intents_and_user_tasks() {
         let root = std::env::temp_dir().join(format!(
             "identity-prompt-block-test-{}",
             SystemTime::now()
@@ -351,35 +361,36 @@ mod tests {
 
         assert!(error.to_string().contains("banking_tokens"));
 
+        let credential = "Authorization:\r\nBearer example-only";
+        for error in [
+            generate_meslice(&paths, credential, 1).unwrap_err(),
+            build_prompt_package(&paths, "Orchard", credential, 1).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "blocked capture content: credential marker `authorization: bearer `"
+            );
+        }
+
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checks_sensitive_markers_beyond_the_display_limit_and_across_lines() {
+        let unsafe_tail = format!("{} api_key=example-only", "a".repeat(320));
+        for summary in [
+            unsafe_tail.as_str(),
+            "Authorization:\nBearer example-only",
+            "Orchard password reminder.",
+        ] {
+            assert!(validate_context_field(summary).is_err());
+        }
     }
 
     #[test]
     fn caps_fact_length_and_total_fact_budget() {
         let long_summary = "a".repeat(500);
-        let results = (0..10)
-            .map(|id| MemorySearchResult {
-                score: 1,
-                node: MemoryNode {
-                    id,
-                    node_uid: format!("00000000-0000-4000-8000-{id:012}"),
-                    cleaned_event_id: id,
-                    source: "test".to_string(),
-                    domain_context: "local.capture".to_string(),
-                    entity_type: "DOCUMENT".to_string(),
-                    summary: long_summary.clone(),
-                    structured_attributes: "{}".to_string(),
-                    raw_text: long_summary.clone(),
-                    content_hash: "hash".to_string(),
-                    created_at_ms: id,
-                    created_at_utc: "1970-01-01T00:00:00.000Z".to_string(),
-                    last_accessed_ms: id,
-                    last_accessed_utc: "1970-01-01T00:00:00.000Z".to_string(),
-                },
-            })
-            .collect::<Vec<_>>();
-
-        let facts = results_to_facts(results);
+        let facts = summaries_to_facts([long_summary.as_str(); 10]);
         let total = facts.iter().map(|fact| fact.len()).sum::<usize>();
 
         assert!(facts.iter().all(|fact| fact.len() <= 323));

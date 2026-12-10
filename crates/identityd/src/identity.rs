@@ -10,6 +10,7 @@ use crate::embedding::{
     EMBEDDING_DIM, EMBEDDING_MODEL_ID, EMBEDDING_RUNTIME_HASH, EMBEDDING_RUNTIME_ONNX,
 };
 use crate::ingest_safety::{check_with_folded_whitespace, validate_content};
+use crate::slice::validate_context_field;
 use crate::transit::CleanedEvent;
 use crate::vector_store::{VectorStore, VectorStoreError};
 use crate::workspace::IdentityPaths;
@@ -75,7 +76,7 @@ pub struct MemorySearchResult {
 
 enum SearchView {
     History,
-    HotkeyContext,
+    CurrentContext,
 }
 
 struct CurrentOutcome {
@@ -102,7 +103,7 @@ impl CurrentOutcome {
         let mut fields = Vec::new();
         for (key, value) in self.attributes {
             // Keep the capture check on the original field spelling as well as the
-            // clipboard builder's check on the rendered fact (e.g. Authorization: Bearer).
+            // context builders' check on the rendered fact (e.g. Authorization: Bearer).
             check_with_folded_whitespace(&format!("{key}: {value}"), validate_content).ok()?;
             fields.push(format!("{key}={value}"));
         }
@@ -662,12 +663,12 @@ impl IdentityStore {
         self.search_view(query, limit, SearchView::History)
     }
 
-    pub(crate) fn search_hotkey_context(
+    pub(crate) fn search_current_context(
         &self,
         query: &str,
         limit: u32,
     ) -> Result<Vec<MemorySearchResult>, IdentityError> {
-        self.search_view(query, limit, SearchView::HotkeyContext)
+        self.search_view(query, limit, SearchView::CurrentContext)
     }
 
     fn search_view(
@@ -703,7 +704,7 @@ impl IdentityStore {
             let score = (token_score != 0 || vector_score >= 0.15)
                 .then(|| scaled_score(token_score, vector_score));
 
-            if matches!(view, SearchView::HotkeyContext)
+            if matches!(view, SearchView::CurrentContext)
                 && node.domain_context == "agent.outcome"
                 && node.entity_type == "AGENT_DELTA"
             {
@@ -753,7 +754,14 @@ impl IdentityStore {
                 .then_with(|| right.node.created_at_ms.cmp(&left.node.created_at_ms))
                 .then_with(|| right.node.id.cmp(&left.node.id))
         });
-        results.truncate(limit as usize);
+        let results: Vec<_> = results
+            .into_iter()
+            .filter(|hit| match view {
+                SearchView::History => true,
+                SearchView::CurrentContext => validate_context_field(&hit.node.summary).is_ok(),
+            })
+            .take(limit as usize)
+            .collect();
         self.backend
             .mark_nodes_accessed(results.iter().map(|result| result.node.id))?;
 
@@ -5296,7 +5304,7 @@ mod tests {
             .insert_memory_from_cleaned(&outcome.to_cleaned_event().unwrap())
             .unwrap();
 
-        let hits = store.search_hotkey_context("Orchard Project", 1).unwrap();
+        let hits = store.search_current_context("Orchard Project", 1).unwrap();
         drop(store);
         fs::remove_dir_all(root).unwrap();
         assert_eq!(hits.len(), 1);
@@ -5735,7 +5743,7 @@ mod tests {
             "review_day: Tuesday",
         );
 
-        let results = store.search_hotkey_context("Orchard", 2).unwrap();
+        let results = store.search_current_context("Orchard", 2).unwrap();
         assert_eq!(results.len(), 2);
         for (day, cadence, other_cadence) in [
             ("Tuesday", "weekly", "monthly"),

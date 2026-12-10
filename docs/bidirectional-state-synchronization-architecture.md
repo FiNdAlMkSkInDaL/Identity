@@ -16,9 +16,9 @@ Sections 1–8 preserve the original architecture proposal. Its session watcher,
 
 ### Recall the latest reviewed update
 
-The hotkey groups attribute-bearing outcomes by their complete set of reviewed entity names. Entity order and ASCII letter case are ignored. For each key it uses the most recent assignment, so a correction can change one field and keep the others. Search ranks the 500 most recent memory nodes. When that window is full and a reviewed outcome matches, the daemon scans earlier reviewed outcomes for inherited fields. The ledger keeps the original records. [Original roadmap, Task 3.3](https://github.com/FiNdAlMkSkInDaL/Identity/blob/18e114a4f2093dfd93c9ea3bd5b78e77ac93d800/docs/engineering-roadmap.md#task-33-graph-reconciliation-and-decay)
+The hotkey, `slice-preview` and `prompt-package` group attribute-bearing outcomes by their complete set of reviewed entity names. Entity order and ASCII letter case are ignored. For each key they use the most recent assignment, so a correction can change one field and keep the others. Search ranks the 500 most recent memory nodes. When that window is full and a reviewed outcome matches, the daemon scans earlier reviewed outcomes for inherited fields. The ledger keeps the original records. [Original roadmap, Task 3.3](https://github.com/FiNdAlMkSkInDaL/Identity/blob/18e114a4f2093dfd93c9ea3bd5b78e77ac93d800/docs/engineering-roadmap.md#task-33-graph-reconciliation-and-decay)
 
-The regression commits a weekly Monday review for Orchard, then changes only `review_day` to Tuesday. It checks the next hotkey block at both the normal three-fact limit and a one-fact limit, then verifies the original Monday record by public node ID with `agent-delta-show`. Run it from the repository root.
+The regression commits a weekly Monday review for Orchard, then changes only `review_day` to Tuesday. It checks all three outputs at limits of three facts and one fact, then verifies the original Monday record by public node ID with `agent-delta-show`. Run it from the repository root.
 
 ```powershell
 cargo test --locked -p identityd --test agent_delta_filters orchard_hotkey

@@ -1,8 +1,9 @@
 use crate::context_snapshot::ContextSnapshot;
 use crate::identity::IdentityStore;
-use crate::ingest_safety::{check_with_folded_whitespace, validate_content, IngestSafetyError};
+use crate::ingest_safety::{check_with_folded_whitespace, validate_content};
 use crate::project_profile::ProjectProfile;
-use crate::slice::security_block;
+use crate::slice::validate_context_field;
+pub use crate::slice::SliceError as ContextBuildError;
 use crate::workspace::IdentityPaths;
 use std::cmp::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,37 +25,6 @@ pub struct IdentityContext {
     pub profile_name: Option<String>,
     pub guardrails: Vec<String>,
     pub facts: Vec<String>,
-}
-
-#[derive(Debug)]
-pub enum ContextBuildError {
-    Blocked(crate::slice::SecurityBlock),
-    UnsafeContent(IngestSafetyError),
-    ClockBeforeUnixEpoch,
-    Identity(crate::identity::IdentityError),
-}
-
-impl std::fmt::Display for ContextBuildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Blocked(block) => write!(
-                f,
-                "blocked by security policy: {} matched '{}'",
-                block.category, block.matched_term
-            ),
-            Self::UnsafeContent(err) => err.fmt(f),
-            Self::ClockBeforeUnixEpoch => write!(f, "system clock is before the Unix epoch"),
-            Self::Identity(err) => write!(f, "identity store error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for ContextBuildError {}
-
-impl From<crate::identity::IdentityError> for ContextBuildError {
-    fn from(value: crate::identity::IdentityError) -> Self {
-        Self::Identity(value)
-    }
 }
 
 impl IdentityContext {
@@ -221,44 +191,46 @@ pub fn build_identity_context(
 
     let mut facts = Vec::new();
     if let Ok(store) = IdentityStore::open(paths) {
-        let mut seen_uids = std::collections::HashSet::new();
-        let mut candidates = Vec::new();
-        let mut sequence = 0usize;
+        let mut candidates = std::collections::HashMap::<i64, ContextFactCandidate>::new();
 
         for term in &query_terms {
-            if let Ok(results) = store.search_hotkey_context(term, limit) {
+            if let Ok(results) = store.search_current_context(term, limit) {
                 for result in results {
-                    if seen_uids.insert(result.node.node_uid.clone()) {
-                        candidates.push(ContextFactCandidate {
+                    let sequence = candidates.len();
+                    let score = Some(result.score);
+                    candidates
+                        .entry(result.node.id)
+                        .and_modify(|candidate| {
+                            candidate.search_score = candidate.search_score.max(score);
+                        })
+                        .or_insert_with(|| ContextFactCandidate {
                             node: result.node,
-                            origin: CandidateOrigin::Search(result.score),
+                            search_score: score,
                             sequence,
                         });
-                        sequence += 1;
-                    }
                 }
             }
         }
 
         if should_include_recent_page_context(snapshot) {
             if let Ok(recent_pages) = store.recent_selected_page_captures(limit.min(3)) {
-                let recent_pages = recent_pages
+                for node in recent_pages
                     .into_iter()
                     .filter(|node| is_fresh_recent_page_context(node, now))
-                    .filter(|node| seen_uids.insert(node.node_uid.clone()))
-                    .collect::<Vec<_>>();
-                for node in recent_pages {
-                    candidates.push(ContextFactCandidate {
-                        node,
-                        origin: CandidateOrigin::RecentSelectedPage,
-                        sequence,
-                    });
-                    sequence += 1;
+                {
+                    let sequence = candidates.len();
+                    candidates
+                        .entry(node.id)
+                        .or_insert_with(|| ContextFactCandidate {
+                            node,
+                            search_score: None,
+                            sequence,
+                        });
                 }
             }
         }
 
-        facts = rank_memory_facts(candidates, limit);
+        facts = rank_memory_facts(candidates.into_values(), limit);
     }
 
     let seed_input = format!(
@@ -286,14 +258,9 @@ pub fn build_identity_context(
 #[derive(Debug)]
 struct ContextFactCandidate {
     node: crate::identity::MemoryNode,
-    origin: CandidateOrigin,
+    // A recently selected page can enter the block without matching a search.
+    search_score: Option<u32>,
     sequence: usize,
-}
-
-#[derive(Debug)]
-enum CandidateOrigin {
-    Search(u32),
-    RecentSelectedPage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,7 +283,10 @@ struct PreparedFact {
     sequence: usize,
 }
 
-fn rank_memory_facts(candidates: Vec<ContextFactCandidate>, limit: u32) -> Vec<String> {
+fn rank_memory_facts(
+    candidates: impl IntoIterator<Item = ContextFactCandidate>,
+    limit: u32,
+) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
@@ -522,15 +492,6 @@ fn push_query_term(terms: &mut Vec<String>, term: &str) {
     terms.push(trimmed.to_string());
 }
 
-fn validate_context_field(field: &str) -> Result<(), ContextBuildError> {
-    check_with_folded_whitespace(field, |text| {
-        if let Some(block) = security_block(text) {
-            return Err(ContextBuildError::Blocked(block));
-        }
-        validate_content(text).map_err(ContextBuildError::UnsafeContent)
-    })
-}
-
 fn prepare_fact(candidate: ContextFactCandidate) -> Option<PreparedFact> {
     let summary = &candidate.node.summary;
     validate_context_field(summary).ok()?;
@@ -548,7 +509,7 @@ fn prepare_fact(candidate: ContextFactCandidate) -> Option<PreparedFact> {
     }
 
     let kind = context_source_kind(&candidate.node);
-    let score = context_fact_score(&candidate.origin, kind);
+    let score = context_fact_score(candidate.search_score, kind);
     let source_key = source_diversity_key(&candidate.node, &text, kind);
     let domain_key = normalize_fact_key(&candidate.node.domain_context);
 
@@ -572,11 +533,8 @@ fn compare_prepared_facts(left: &PreparedFact, right: &PreparedFact) -> Ordering
         .then_with(|| left.sequence.cmp(&right.sequence))
 }
 
-fn context_fact_score(origin: &CandidateOrigin, kind: ContextSourceKind) -> u32 {
-    let base = match origin {
-        CandidateOrigin::Search(score) => score.saturating_add(200),
-        CandidateOrigin::RecentSelectedPage => 700,
-    };
+fn context_fact_score(search_score: Option<u32>, kind: ContextSourceKind) -> u32 {
+    let base = search_score.map_or(700, |score| score.saturating_add(200));
     let diversity_bonus = match kind {
         ContextSourceKind::SelectedPage => 80,
         ContextSourceKind::Other => 40,
@@ -1492,7 +1450,7 @@ mod tests {
                 last_accessed_ms: id,
                 last_accessed_utc: "1970-01-01T00:00:00.000Z".to_string(),
             },
-            origin: CandidateOrigin::Search(score),
+            search_score: Some(score),
             sequence: id as usize,
         }
     }

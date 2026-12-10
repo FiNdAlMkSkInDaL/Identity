@@ -1,6 +1,7 @@
 use identityd::{
     context_builder::build_identity_context, context_snapshot::ContextSnapshot,
-    delta::extract_agent_delta, identity::IdentityStore, workspace::IdentityPaths,
+    delta::extract_agent_delta, identity::IdentityStore, project_profile::ProjectProfile,
+    transit::CleanedEvent, workspace::IdentityPaths,
 };
 use serde_json::{json, Value};
 use std::{
@@ -29,7 +30,7 @@ impl TestWorkspace {
         }
     }
 
-    fn run_json(&self, args: &[&str]) -> Value {
+    fn run_text(&self, args: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_identityd"))
             .arg("--root")
             .arg(&self.path)
@@ -41,7 +42,11 @@ impl TestWorkspace {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn run_json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.run_text(args)).unwrap()
     }
 }
 
@@ -154,7 +159,7 @@ fn reviewed_non_latin_entity_survives_commit_display_and_filtering() {
 }
 
 #[test]
-fn orchard_hotkey_recalls_the_corrected_day_and_original_cadence() {
+fn orchard_hotkey_slice_and_prompt_recall_the_corrected_schedule() {
     let workspace = TestWorkspace::new();
     let paths = IdentityPaths::from_root(workspace.path.clone());
     let snapshot = ContextSnapshot {
@@ -204,10 +209,36 @@ fn orchard_hotkey_recalls_the_corrected_day_and_original_cadence() {
     );
     // The hotkey uses three facts. A one-fact budget still needs the complete schedule.
     for limit in [3, 1] {
-        let corrected = context_block(limit);
-        assert!(corrected.contains("review_day=Tuesday"), "{corrected}");
-        assert!(corrected.contains("cadence=weekly"), "{corrected}");
-        assert!(!corrected.contains("Monday"), "{corrected}");
+        let limit_arg = limit.to_string();
+        let intent = &snapshot.window_title;
+        let preview =
+            workspace.run_text(&["slice-preview", "--intent", intent, "--limit", &limit_arg]);
+        let task = "Prepare the review agenda.";
+        let package = workspace.run_text(&[
+            "prompt-package",
+            "--intent",
+            intent,
+            "--limit",
+            &limit_arg,
+            "--prompt",
+            task,
+        ]);
+        assert_eq!(package.trim_end().lines().last(), Some(task));
+        for (surface, corrected) in [
+            ("hotkey", context_block(limit)),
+            ("slice-preview", preview),
+            ("prompt-package", package),
+        ] {
+            assert!(
+                corrected.contains("review_day=Tuesday"),
+                "{surface}: {corrected}"
+            );
+            assert!(
+                corrected.contains("cadence=weekly"),
+                "{surface}: {corrected}"
+            );
+            assert!(!corrected.contains("Monday"), "{surface}: {corrected}");
+        }
     }
     let original = workspace.run_json(&["agent-delta-show", "--node-id", &monday_id]);
     assert_eq!(original[0]["node_id"], monday_id);
@@ -215,6 +246,101 @@ fn orchard_hotkey_recalls_the_corrected_day_and_original_cadence() {
         original[0]["delta_attributes"],
         json!({"review_day": "Monday", "cadence": "weekly"})
     );
+}
+
+#[test]
+fn hotkey_ranks_shared_project_notes_by_their_strongest_match() {
+    let workspace = TestWorkspace::new();
+    let paths = IdentityPaths::from_root(workspace.path.clone());
+    paths.ensure().unwrap();
+    let store = IdentityStore::open(&paths).unwrap();
+    let pooling = "Identity uses attention-mask mean pooling for MiniLM token vectors.";
+    let notes = [
+        pooling,
+        "Identity limits the Windows clipboard block to 8000 UTF-16 units.",
+        "The clipboard block keeps guardrails whole when trimming for size.",
+        "The clipboard block carries project guardrails before retrieved facts.",
+        "Identity accepts explicit reviewed updates through the agent-delta commands.",
+    ];
+    for (id, note) in (1..).zip(notes) {
+        store
+            .insert_memory_from_cleaned(&CleanedEvent {
+                id,
+                captured_event_id: id,
+                source: "manual".into(),
+                cleaned_content: note.into(),
+                content_hash: format!("note-{id}"),
+                cleaned_at_ms: id,
+                promoted_at_ms: None,
+            })
+            .unwrap();
+    }
+    let snapshot = ContextSnapshot {
+        process_name: "code".into(),
+        window_title: "MiniLM token vectors attention-mask mean pooling - Identity".into(),
+        focused_text: None,
+    };
+    for terms in [
+        ["Identity", "clipboard block"],
+        ["clipboard block", "Identity"],
+    ] {
+        let profile = ProjectProfile {
+            name: "Identity".into(),
+            window_filters: vec!["Identity".into()],
+            memory_query_terms: terms.map(str::to_owned).into(),
+            guardrails: vec![],
+        };
+        let facts = build_identity_context(&paths, &snapshot, Some(&profile), 3)
+            .unwrap()
+            .facts;
+        assert_eq!(
+            facts.first().map(String::as_str),
+            Some(pooling),
+            "{terms:?}: {facts:?}"
+        );
+        assert_eq!(facts.iter().filter(|&fact| fact == pooling).count(), 1);
+    }
+}
+
+#[test]
+fn unsafe_matches_do_not_use_the_current_context_limit() {
+    let workspace = TestWorkspace::new();
+    let safe = "Orchard meets weekly.";
+    let blocked = "Orchard Orchard Orchard password policy reminder.";
+    for content in [safe, blocked] {
+        workspace.run_text(&["ingest", "--source", "manual", "--content", content]);
+    }
+    workspace.run_text(&["process-once", "--limit", "2"]);
+    workspace.run_text(&["promote-once", "--limit", "2"]);
+    let history = workspace.run_text(&["memory-search", "--query", "Orchard", "--limit", "1"]);
+    assert!(
+        history.contains(blocked) && !history.contains(safe),
+        "{history}"
+    );
+
+    let snapshot = ContextSnapshot {
+        window_title: "Orchard".into(),
+        ..Default::default()
+    };
+    let paths = IdentityPaths::from_root(workspace.path.clone());
+    let hotkey = build_identity_context(&paths, &snapshot, None, 1).unwrap();
+    assert_eq!(hotkey.facts, [safe]);
+    let preview = workspace.run_text(&["slice-preview", "--intent", "Orchard", "--limit", "1"]);
+    let package = workspace.run_text(&[
+        "prompt-package",
+        "--intent",
+        "Orchard",
+        "--limit",
+        "1",
+        "--prompt",
+        "Make an agenda.",
+    ]);
+    for output in [preview, package] {
+        assert!(
+            output.contains(safe) && !output.contains(blocked),
+            "{output}"
+        );
+    }
 }
 
 #[test]

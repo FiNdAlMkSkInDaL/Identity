@@ -20,6 +20,14 @@ Rust daemon `identityd` in `crates/identityd`:
 
 The default embedding is a **prototype hash embedding**. The opt-in ONNX path uses MiniLM's attention mask when averaging token vectors for promotion and search. Existing ONNX workspaces rebuild their vectors on first open with the matching model. [Verification and upgrade instructions](docs/local-vector-synthesis-architecture.md#real-model-onnx-check)
 
+## Where development stands
+
+The Windows prototype now demonstrates the full local loop. It retrieves project memory, copies a context block on demand and picks up a correction after you review and commit it. The earlier record stays readable by ID. [Original roadmap](https://github.com/FiNdAlMkSkInDaL/Identity/blob/18e114a4f2093dfd93c9ea3bd5b78e77ac93d800/docs/engineering-roadmap.md) · [Correction and recall check](docs/bidirectional-state-synchronization-architecture.md#recall-the-latest-reviewed-update)
+
+We replayed Identity's own MiniLM pooling change across two agent sessions in a temporary workspace. The first recorded the old pooling rule and its 384-dimensional output, then updated only the pooling rule. A fresh session used `prompt-package` to answer how MiniLM pools tokens and what width it returns. It got the attention-mask mean and the original width from one fact, without opening the source. A Windows clipboard limit in the same workspace appeared only when queried separately. [Pooling change](https://github.com/FiNdAlMkSkInDaL/Identity/commit/674c7d75ec245283a5e631e8403dca1b1ce45f96)
+
+The open question for everyday use is whether the hotkey saves a lookup when you return to a project with an ordinary mix of notes. Remote attestation stays on the research list until a specific endpoint requires it.
+
 ## Quick start
 
 ```powershell
@@ -38,13 +46,15 @@ cargo run -p identityd -- memory-list --limit 10
 cargo run -p identityd -- memory-search --query "local-first"
 ```
 
-Start the loop (when you want it running):
+On Windows, leave this running in a terminal to enable the hotkey.
 
 ```powershell
-cargo run -p identityd -- daemon --process-limit 10 --promote-limit 10 --idle-ms 5000 --interval-ms 2000
+cargo run --locked -p identityd -- daemon --hotkey
 ```
 
-Or use `start-identity.cmd` / `start-identity-hidden.cmd` on Windows.
+For project-specific facts and guardrails, edit the example profile in `~/.identity/projects.json` to match your window title and search terms. Focus that window and press `Ctrl+Shift+I` to copy its context. This command reads the foreground window on demand. Press `Ctrl+C` in the daemon terminal to stop it.
+
+The Windows launchers also capture foreground-window activity periodically. To use them, first run `cargo build --locked --release -p identityd --target-dir target`, then run `.\start-identity.cmd` for visible logs or `.\start-identity-hidden.cmd` to start it hidden.
 
 To turn a local task's multiline output into a reviewed memory update in a temporary workspace, run the [write-back example](docs/bidirectional-state-synchronization-architecture.md#run-the-write-back-example).
 

@@ -1,10 +1,8 @@
 # Cryptographic Context Fragmentation and Ephemeral Handshake Architecture: Identity
 
-This document proposes the architecture for solving the second major Identity challenge: cryptographic context fragmentation and trustless context streaming.
+Today `slice-preview` prints a bounded context block from local memory. `prompt-package` adds the user's task and prints the result locally. The delimiters mark the block and the timestamp states its intended expiry. A recipient can retain copied text beyond that time.
 
-The goal is to ensure that external AI agents, web applications, and foundational model APIs never interface directly with the master `.me` database. Instead, they receive isolated, time-bound context mutations called `.meslice` blocks.
-
-For implementation sequencing, see the Phase 2 and Phase 3 plans in [Engineering Roadmap](engineering-roadmap.md).
+Sections 1–6 describe the original proposal for sharing context with external agents. In the proposed enclave path, Identity would check attestation evidence about the remote workload before releasing a slice. The roadmap prioritizes the local workflow. Revisit enclave integration when a partner identifies a workload that needs a slice and the evidence Identity must verify before sharing it. [Original roadmap, Task 3.4](https://github.com/FiNdAlMkSkInDaL/Identity/blob/18e114a4f2093dfd93c9ea3bd5b78e77ac93d800/docs/engineering-roadmap.md#task-34-trusted-execution-environment-integrations)
 
 ## 1. Zero-Trust Access Paradigm
 
