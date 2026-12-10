@@ -65,13 +65,17 @@ fn validate_source(source: &str) -> Result<(), IngestSafetyError> {
     Ok(())
 }
 
-fn validate_content(content: &str) -> Result<(), IngestSafetyError> {
-    if content.len() > MAX_CAPTURE_CONTENT_BYTES {
+pub fn validate_capture_size(bytes: usize) -> Result<(), IngestSafetyError> {
+    if bytes > MAX_CAPTURE_CONTENT_BYTES {
         return Err(IngestSafetyError::BlockedContent(
             "capture exceeds 1MB transit budget".to_string(),
         ));
     }
+    Ok(())
+}
 
+fn validate_content(content: &str) -> Result<(), IngestSafetyError> {
+    validate_capture_size(content.len())?;
     let lower = content.to_ascii_lowercase();
 
     if lower.contains("-----begin openssh private key-----")

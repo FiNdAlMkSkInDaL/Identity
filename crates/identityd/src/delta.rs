@@ -1,4 +1,4 @@
-use crate::ingest_safety::{validate_capture, IngestSafetyError};
+use crate::ingest_safety::{validate_capture, validate_capture_size, IngestSafetyError};
 use crate::slice::security_block;
 use crate::transit::CleanedEvent;
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,7 @@ pub fn extract_agent_delta(
     input: &str,
     source: Option<&str>,
 ) -> Result<AgentDelta, AgentDeltaError> {
+    validate_capture_size(input.len())?;
     let source = normalize_agent_delta_source(source);
     let normalized = normalize_delta_text(input);
     if normalized.is_empty() {
@@ -118,7 +119,7 @@ pub fn extract_agent_delta(
             MAX_DELTA_SUMMARY_CHARS,
         ),
         entities: extract_entities(&normalized),
-        attributes: extract_attributes(&normalized),
+        attributes: extract_attributes(input),
         requires_review: !review_required_categories.is_empty(),
         review_required_categories,
     };
@@ -727,7 +728,7 @@ fn is_entity_stop_word(word: &str) -> bool {
 
 fn extract_attributes(text: &str) -> Vec<DeltaAttribute> {
     let mut attributes = Vec::new();
-    for part in text.split([';', '\n']) {
+    for part in text.split([';', '\r', '\n']) {
         if attributes.len() >= MAX_DELTA_ATTRIBUTES {
             break;
         }
@@ -735,7 +736,10 @@ fn extract_attributes(text: &str) -> Vec<DeltaAttribute> {
             continue;
         };
         let key = normalize_attribute_key(key);
-        let value = truncate_chars(value.trim(), MAX_DELTA_ATTRIBUTE_VALUE_CHARS);
+        let value = truncate_chars(
+            &normalize_delta_text(value),
+            MAX_DELTA_ATTRIBUTE_VALUE_CHARS,
+        );
         if key.is_empty()
             || value.is_empty()
             || attributes
@@ -863,6 +867,46 @@ mod tests {
             vec!["private_communications"]
         );
         assert!(delta.requires_review);
+    }
+
+    #[test]
+    fn extracts_separate_attributes_from_multiline_task_output() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let output = [
+                "Updated Orchard Project.",
+                "Review day: next\t Monday; stage: ready",
+                "",
+                "Item count: 2",
+            ]
+            .join(newline);
+            let delta = extract_agent_delta(&output, Some("schedule")).unwrap();
+            assert_eq!(delta.summary, "Updated Orchard Project.");
+            let attributes: Vec<_> = delta
+                .attributes
+                .iter()
+                .map(|attr| (attr.key.as_str(), attr.value.as_str()))
+                .collect();
+            assert_eq!(
+                attributes,
+                [
+                    ("review_day", "next Monday"),
+                    ("stage", "ready"),
+                    ("item_count", "2")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_task_output_budget_before_whitespace_normalization() {
+        let text = "Updated Orchard Project.\nreview_day: Monday";
+        let mut output = text.to_owned();
+        output.push_str(&" ".repeat(crate::ingest_safety::MAX_CAPTURE_CONTENT_BYTES - text.len()));
+        assert!(extract_agent_delta(&output, None).is_ok());
+
+        output.push('\n');
+        let error = extract_agent_delta(&output, None).unwrap_err();
+        assert!(error.to_string().contains("exceeds 1MB"));
     }
 
     #[test]

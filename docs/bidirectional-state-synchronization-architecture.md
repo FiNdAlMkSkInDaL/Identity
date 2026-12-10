@@ -10,7 +10,7 @@ The default Windows build passes these three V0 checks.
 
 1. **Check the inspection commands.** Given matching and near-matching outcomes, `list`, `stats` and `summary` agree on which outcomes satisfy combined filters within the same limit. `show` retrieves one outcome by public ID. On a fresh workspace path, a filter unsupported by the chosen command produces an error before the workspace is created.
 2. **Round-trip the displayed values.** Regression tests cover committing a reviewed outcome with a non-Latin entity name, displaying that name and using it as an exact entity filter. They also cover an existing edge stored as `related-to` that can be retrieved by its displayed label `RELATED_TO` and public endpoint ID under a result limit.
-3. **Verify a write-back from preview to history.** The [runnable example](#run-the-write-back-example) checks the retry receipt, changes one attribute, and verifies the direction and endpoints of all four history edges.
+3. **Verify a write-back from task output to history.** The [runnable example](#run-the-write-back-example) extracts a candidate from a local task's output, validates it, checks the retry receipt, and verifies the history edges after a second update. This exercises the capture, extraction, and graph-update checks in the [original MVP criteria](https://github.com/FiNdAlMkSkInDaL/Identity/blob/18e114a4f2093dfd93c9ea3bd5b78e77ac93d800/docs/engineering-roadmap.md#6-mvp-success-criteria).
 
 Sections 1–8 preserve the original architecture proposal. Its session watcher, model-assisted extraction and remote handshake were longer-term ideas. The V0 workflow begins with an outcome the user explicitly submits.
 
@@ -23,9 +23,17 @@ cargo build --locked --release -p identityd --target-dir target
 .\scripts\example-agent-delta-writeback.ps1
 ```
 
-The script previews a reviewed JSON outcome for Orchard Project and validates that preview. It submits the same JSON twice with `agent-delta-commit --json`. The first receipt says `created`. The retry says `existing` and carries the same public node ID.
+The script updates a temporary Orchard Project schedule file and passes the task's output to `agent-delta-preview --stdin --source example`. The 1 MiB input limit counts the original UTF-8 bytes, including whitespace. The example output contains a summary and two lines read back from the file.
 
-The script then changes only `review_day` from `Monday` to `Tuesday`. The third receipt says `created` and carries a new ID. The script reads back both days with `agent-delta-show`, then uses `agent-delta-edges --node-id` to check each relationship against the two IDs from the receipts.
+```text
+Updated the review schedule for Orchard Project.
+review_day: Monday
+cadence: weekly
+```
+
+The script checks the extracted project, outcome state, and both attributes. The extractor can also suggest a capitalized weekday as an entity. The example keeps only Orchard Project in the entity list and keeps the weekday in `review_day`, then validates that reviewed JSON. It verifies that the ledger is created only on commit. The first explicit commit returns `created`. Submitting the same reviewed JSON again returns `existing` with the same public node ID.
+
+The task then writes Tuesday to the schedule. The script previews, checks, validates, and commits that output. It verifies both stored days and their weekly cadence with `agent-delta-show`, then uses `agent-delta-edges --node-id` to check each relationship against the two IDs from the receipts.
 
 | From | Relationship | To |
 | --- | --- | --- |

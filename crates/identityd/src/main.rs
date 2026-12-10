@@ -29,6 +29,7 @@ use identityd::filesystem::{
     ensure_safe_watch_root, FileWatcher, FileWatcherConfig, FileWatcherMode, WATCH_UNSAFE_ROOT_FLAG,
 };
 use identityd::identity::IdentityStore;
+use identityd::ingest_safety::{validate_capture_size, MAX_CAPTURE_CONTENT_BYTES};
 use identityd::processor::{
     pipeline_once_if_idle, process_capture, process_once, process_once_if_idle, promote_capture,
     promote_once,
@@ -1598,9 +1599,12 @@ fn read_agent_delta_candidate(
 
 fn read_agent_delta_text(args: &[String]) -> Result<String, Box<dyn Error>> {
     if has_flag(args, "--stdin") {
-        let mut content = String::new();
-        std::io::stdin().read_to_string(&mut content)?;
-        return Ok(content);
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(MAX_CAPTURE_CONTENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        validate_capture_size(bytes.len())?;
+        return Ok(String::from_utf8(bytes)?);
     }
 
     if let Some(text) = read_required_optional_flag_value(args, "agent-delta", "--text")? {
